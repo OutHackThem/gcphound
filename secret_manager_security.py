@@ -5,6 +5,7 @@ import argparse
 import subprocess
 import csv
 from datetime import datetime, timezone
+from tqdm import tqdm
 
 TESTS = {
 	"secret_public_access": {
@@ -583,7 +584,7 @@ Examples:
 		"findings": {}
 	}
 
-	for project in projects:
+	for project in tqdm(projects, desc="Scanning projects", unit="project"):
 		print(f"\n{'='*70}")
 		print(f"PROJECT: {project}")
 		print(f"{'='*70}")
@@ -611,21 +612,19 @@ Examples:
 			"secret_service_account_key_access": (testSecretServiceAccountKeyAccess, [project, secrets]),
 		}
 
-		for testKey, (testFunc, testArgs) in testFunctions.items():
-			if args.test and args.test != testKey:
-				continue
-				
+		testsToRun = testFunctions.items() if not args.test else [(k, v) for k, v in testFunctions.items() if k == args.test]
+		
+		for testKey, (testFunc, testArgs) in tqdm(testsToRun, desc=f"  Running tests", unit="test", leave=False):
 			testInfo = TESTS[testKey]
-			print(f"\n  [{testInfo['id']}] Running: {testInfo['name']}...")
 			
 			findings = testFunc(*testArgs)
 			
 			if findings:
-				print(f"	  FAIL: {len(findings)} finding(s)")
+				tqdm.write(f"  [{testInfo['id']}] {testInfo['name']}: FAIL - {len(findings)} finding(s)")
 				for f in findings:
-					print(f"		- {f.get('resource', 'N/A')}: {f.get('issue', '')}")
+					tqdm.write(f"    - {f.get('resource', 'N/A')}: {f.get('issue', '')}")
 			else:
-				print(f"	  PASS: No issues found")
+				tqdm.write(f"  [{testInfo['id']}] {testInfo['name']}: PASS")
 			
 			if testKey not in allResults["findings"]:
 				allResults["findings"][testKey] = []
