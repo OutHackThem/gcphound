@@ -688,19 +688,19 @@ Examples:
 		"findings": {}
 	}
 
-	for project in tqdm(projects, desc="Scanning projects", unit="project"):
-		tqdm.write(f"\n{'='*70}")
-		tqdm.write(f"PROJECT: {project}")
-		tqdm.write(f"{'='*70}")
+	for project in projects:
+		print(f"\n{'='*70}")
+		print(f"PROJECT: {project}")
+		print(f"{'='*70}")
 
 		reposJson    = runCmd(
 			f"gcloud artifacts repositories list --project={project} --format=json 2>/dev/null"
 		)
 		repositories = json.loads(reposJson) if reposJson else []
-		tqdm.write(f"  Found {len(repositories)} repository(ies)")
+		print(f"  Found {len(repositories)} repository(ies)")
 
 		if not repositories:
-			tqdm.write("  No repositories to scan")
+			print("  No repositories to scan")
 			continue
 
 		testFunctions = {
@@ -722,18 +722,22 @@ Examples:
 
 		testsToRun = [(k, v) for k, v in testFunctions.items() if not args.test or k == args.test]
 		
-		for testKey, (testFunc, testArgs) in tqdm(testsToRun, desc="  Running tests", unit="test", leave=False):
+		for testKey, (testFunc, testArgs) in testsToRun:
 			testInfo = TESTS[testKey]
-			tqdm.write(f"\n  [{testInfo['id']}] Running: {testInfo['name']}...")
+			print(f"\n  [{testInfo['id']}] Running: {testInfo['name']}...")
 			
-			findings = testFunc(*testArgs)
+			# Progress bar over repositories
+			findings = []
+			for repo in tqdm(testArgs[1], desc="    Scanning repos", unit="repo", leave=False):
+				result = testFunc(testArgs[0], [repo])
+				findings.extend(result)
 			
 			if findings:
-				tqdm.write(f"      FAIL: {len(findings)} finding(s)")
+				print(f"      FAIL: {len(findings)} finding(s)")
 				for f in findings:
-					tqdm.write(f"        - {f.get('resource', 'N/A')}: {f.get('issue', '')}")
+					print(f"        - {f.get('resource', 'N/A')}: {f.get('issue', '')}")
 			else:
-				tqdm.write(f"      PASS: No issues found")
+				print(f"      PASS: No issues found")
 			
 			if testKey not in allResults["findings"]:
 				allResults["findings"][testKey] = []
