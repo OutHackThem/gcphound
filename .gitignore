@@ -1,0 +1,45 @@
+# Beads - sensitive/local files
+.beads/*.db
+.beads/*.db-*
+.beads/daemon.*
+.beads/bd.sock
+.beads/.jsonl.lock
+.beads/.local_version
+.beads/sync-state.json
+
+# Git
+.git/
+
+# Copilot session state
+.copilot/
+
+# Generated outputs (do not commit)
+scan.json
+report.html
+graph.svg
+*.mmd
+findings/
+*.bak
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.env
+.venv
+env/
+venv/
+*.egg-info/
+dist/
+build/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
