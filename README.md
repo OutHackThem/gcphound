@@ -2,7 +2,9 @@
 
 GCP Security Audit & Attack Surface Mapping Tool.
 
-GCPHound is a comprehensive security assessment toolkit for Google Cloud Platform. It discovers all resources in a GCP project, maps external-facing attack surfaces, identifies privilege escalation paths, and runs 200+ security checks across 16 service-specific scanners aligned with CIS Benchmarks. Each scanner can be run individually or orchestrated together via the central audit tool.
+GCPHound is a comprehensive security assessment toolkit for Google Cloud Platform. It discovers all resources in a GCP project, maps external-facing attack surfaces, identifies privilege escalation paths, and runs 200+ security checks across 16 service-specific scanners. Each scanner can be run individually or orchestrated together via the central audit tool.
+
+> **Note:** All scanners use the `gcloud` CLI under the hood. Configure `gcloud` with a **read-only / Viewer role** service account that has access to your target project. The tool is designed to scan one project at a time using the `--project PROJECT_ID` parameter.
 
 ## Features
 
@@ -16,15 +18,44 @@ GCPHound is a comprehensive security assessment toolkit for Google Cloud Platfor
 
 ## Prerequisites
 
+### Required
+
 - **Python 3.x**
-- **Google Cloud SDK** (`gcloud` CLI) installed and authenticated
-- **Authentication**: `gcloud auth login` and `gcloud auth application-default login`
-- **Cloud Asset API** enabled for attack surface mapping: `gcloud services enable cloudasset.googleapis.com --project=<PROJECT_ID>`
-- **Permissions**: The authenticated identity needs read access to the services being scanned. Recommended roles:
-  - `roles/viewer` (project-level)
-  - `roles/iam.securityReviewer`
-  - `roles/cloudasset.viewer` (for attack surface mapping)
-  - `roles/securitycenter.findingsViewer` (for SCC scanner, requires org access)
+- **Google Cloud SDK** (`gcloud` CLI) — [Install Guide](https://cloud.google.com/sdk/docs/install)
+
+### Authentication
+
+The scripts rely entirely on `gcloud` CLI for GCP API calls. Configure authentication using one of:
+
+**Option 1: User Account (for local testing)**
+```bash
+gcloud auth login
+gcloud auth application-default login
+```
+
+**Option 2: Service Account (recommended for automation)**
+```bash
+gcloud auth activate-service-account --key-file=/path/to/sa-key.json
+```
+
+Use a service account with **Viewer** (`roles/viewer`) permissions at the project or organization level. This provides read-only access to all resources needed for security scanning.
+
+### Required Permissions
+
+The authenticated identity needs read access to the services being scanned:
+
+| Role | Scope | Purpose |
+|------|-------|---------|
+| `roles/viewer` | Project/Org | Read access to all resources |
+| `roles/iam.securityReviewer` | Project/Org | IAM policy inspection |
+| `roles/cloudasset.viewer` | Project/Org | Attack surface mapping |
+| `roles/securitycenter.findingsViewer` | Org only | SCC scanner (optional) |
+
+### Enable Required APIs
+
+```bash
+gcloud services enable cloudasset.googleapis.com --project=<PROJECT_ID>
+```
 
 ## Attack Surface Mapping
 
