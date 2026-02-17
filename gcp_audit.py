@@ -192,12 +192,12 @@ def printBanner():
 	banner = f"""
 {Colors.CYAN}{Colors.BOLD}
   ╔══════════════════════════════════════════════════════════════════════╗
-  ║                                                                    ║
-  ║                      GCPHound v{VERSION}                          ║
-  ║                                                                    ║
-  ║   Comprehensive security assessment across all GCP services        ║
-  ║   {TOTAL_TESTS} security checks • {len(SCANNERS)} scanners • CIS Benchmark aligned   ║
-  ║                                                                    ║
+  	                                                                    
+  	                      GCPHound v{VERSION} by OutHackThem                         
+  	                                                                    
+  	   Comprehensive security assessment across all GCP services        
+  	   {TOTAL_TESTS} security checks • {len(SCANNERS)} scanners • CIS Benchmark aligned   
+  	                                                                    
   ╚══════════════════════════════════════════════════════════════════════╝
 {Colors.RESET}"""
 	print(banner)
@@ -314,7 +314,7 @@ def runScanner(scannerKey, projectId, orgId, outputDir, scriptDir):
 	try:
 		proc = subprocess.run(
 			cmd,
-			capture_output=True,
+			stderr=subprocess.PIPE,
 			text=True,
 			timeout=600,
 		)
@@ -459,7 +459,7 @@ def generateJsonReport(outputDir, scannerResults, projectId, orgId, totalDuratio
 				"key": r["key"],
 				"name": r["name"],
 				"status": r["status"],
-				"findings_count": r["findings_count"],
+				"findings_count": r["findingsCount"],
 				"duration_seconds": round(r["duration"], 2),
 				"error": r["error"],
 			}
@@ -914,21 +914,21 @@ Output:
 	- audit_report.html (self-contained HTML report)
 		""",
 	)
-	parser.add_argument("--project", help="GCP project ID to audit (required)")
-	parser.add_argument("--org", help="GCP organization ID (enables SCC scanner)")
-	parser.add_argument("--include", help="Comma-separated list of scanners to run (e.g., iam,compute,gke)")
-	parser.add_argument("--exclude", help="Comma-separated list of scanners to skip (e.g., scc,pubsub)")
-	parser.add_argument("--output-dir", default="./audit_results", help="Base output directory (default: ./audit_results)")
-	parser.add_argument("--list-scanners", action="store_true", help="List all available scanners and exit")
-	parser.add_argument("--skip-html", action="store_true", help="Skip HTML report generation")
-	parser.add_argument("--skip-json", action="store_true", help="Skip JSON report generation")
-	parser.add_argument("--skip-merge", action="store_true", help="Skip merged CSV generation")
-	parser.add_argument("--skip-summary", action="store_true", help="Skip auto-run of summarize_findings.py")
+	parser.add_argument("--project", dest="project", help="GCP project ID to audit (required)")
+	parser.add_argument("--org", dest="org", help="GCP organization ID (enables SCC scanner)")
+	parser.add_argument("--include", dest="include", help="Comma-separated list of scanners to run (e.g., iam,compute,gke)")
+	parser.add_argument("--exclude", dest="exclude", help="Comma-separated list of scanners to skip (e.g., scc,pubsub)")
+	parser.add_argument("--output-dir", dest="outputDir", default="./audit_results", help="Base output directory (default: ./audit_results)")
+	parser.add_argument("--list-scanners", dest="listScanners", action="store_true", help="List all available scanners and exit")
+	parser.add_argument("--skip-html", dest="skipHtml", action="store_true", help="Skip HTML report generation")
+	parser.add_argument("--skip-json", dest="skipJson", action="store_true", help="Skip JSON report generation")
+	parser.add_argument("--skip-merge", dest="skipMerge", action="store_true", help="Skip merged CSV generation")
+	parser.add_argument("--skip-summary", dest="skipSummary", action="store_true", help="Skip auto-run of summarize_findings.py")
 	parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
 	args = parser.parse_args()
 
 	# List scanners mode
-	if args.list_scanners:
+	if args.listScanners:
 		printBanner()
 		printScannerTable()
 		return
@@ -994,7 +994,7 @@ Output:
 		if result["status"] == "PASS":
 			print(f"         {Colors.GREEN}✓ PASS{Colors.RESET} — 0 findings ({result['duration']:.1f}s)")
 		elif result["status"] == "FINDINGS":
-			print(f"         {Colors.YELLOW}⚠ {result['findings_count']} finding(s){Colors.RESET} ({result['duration']:.1f}s)")
+			print(f"         {Colors.YELLOW}⚠ {result['findingsCount']} finding(s){Colors.RESET} ({result['duration']:.1f}s)")
 		elif result["status"] == "ERROR":
 			print(f"         {Colors.RED}✗ ERROR{Colors.RESET} — {result.get('error', 'Unknown error')}")
 		elif result["status"] == "SKIPPED":
@@ -1008,8 +1008,8 @@ Output:
 				"key": key,
 				"name": SCANNERS[key]["name"],
 				"status": "SKIPPED",
-				"findings_count": 0,
-				"csv_path": "",
+				"findingsCount": 0,
+				"csvPath": "",
 				"duration": 0.0,
 				"error": "Organization ID not provided",
 			})
@@ -1025,7 +1025,7 @@ Output:
 		if result["status"] == "PASS":
 			print(f"         {Colors.GREEN}✓ PASS{Colors.RESET} — 0 findings ({result['duration']:.1f}s)")
 		elif result["status"] == "FINDINGS":
-			print(f"         {Colors.YELLOW}⚠ {result['findings_count']} finding(s){Colors.RESET} ({result['duration']:.1f}s)")
+			print(f"         {Colors.YELLOW}⚠ {result['findingsCount']} finding(s){Colors.RESET} ({result['duration']:.1f}s)")
 		elif result["status"] == "ERROR":
 			print(f"         {Colors.RED}✗ ERROR{Colors.RESET} — {result.get('error', 'Unknown error')}")
 		print()
@@ -1039,7 +1039,7 @@ Output:
 	# Merge CSVs
 	merged_path = None
 	total_merged = 0
-	if not args.skip_merge:
+	if not args.skipMerge:
 		print(f"  → Merging findings into unified CSV...")
 		merged_path, total_merged = mergeCsvs(run_dir, scannerResults)
 		print(f"    {Colors.GREEN}✓{Colors.RESET} {total_merged} findings → allFindings.csv")
@@ -1047,7 +1047,7 @@ Output:
 	# JSON report
 	report_json_path = None
 	reportData = None
-	if not args.skip_json:
+	if not args.skipJson:
 		print(f"  → Generating JSON report...")
 		report_json_path, reportData = generateJsonReport(
 			run_dir, scannerResults, args.project, args.org, audit_duration
@@ -1056,7 +1056,7 @@ Output:
 
 	# HTML report
 	report_htmlPath = None
-	if not args.skip_html:
+	if not args.skipHtml:
 		if reportData is None:
 			# Need report data for HTML even if JSON was skipped
 			_, reportData = generateJsonReport(
@@ -1067,12 +1067,12 @@ Output:
 		print(f"    {Colors.GREEN}✓{Colors.RESET} audit_report.html")
 
 	# Auto-summary
-	if not args.skip_summary:
+	if not args.skipSummary:
 		print(f"  → Running findings summary...\n")
 		runAutoSummary(run_dir, scriptDir)
 
 	# Final completion banner
-	totalFindings = sum(r["findings_count"] for r in scannerResults)
+	totalFindings = sum(r["findingsCount"] for r in scannerResults)
 	passed = len([r for r in scannerResults if r["status"] == "PASS"])
 	with_findings = len([r for r in scannerResults if r["status"] == "FINDINGS"])
 	errored = len([r for r in scannerResults if r["status"] == "ERROR"])
