@@ -1,10 +1,22 @@
 #!/usr/bin/env python3
 
-import json
 import argparse
-import subprocess
 import csv
+import json
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+
+# Optional progress bar - falls back to no-op if tqdm not installed
+try:
+	from tqdm import tqdm
+except ImportError:
+	def tqdm(iterable, **kwargs):
+		return iterable
+	tqdm.write = print
 
 TESTS = {
 	"instance_public_ip": {
@@ -145,10 +157,106 @@ TESTS = {
 	}
 }
 
-# Execute a shell command and return output
-def runCmd(cmd):
-	result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-	return result.stdout.strip() if result.returncode == 0 else None
+TEST_DEPENDENCIES = {
+	"instance_public_ip": {"instances"},
+	"instance_ssl_not_required": {"instances"},
+	"instance_no_authorized_networks": {"instances"},
+	"instance_backup_disabled": {"instances"},
+	"instance_binary_logging_disabled": {"instances"},
+	"instance_contained_database_auth": {"instances"},
+	"instance_cross_db_ownership_chaining": {"instances"},
+	"instance_no_iam_auth": {"instances"},
+	"instance_audit_logging_disabled": {"instances"},
+	"instance_local_infile_enabled": {"instances"},
+	"instance_log_connections_disabled": {"instances"},
+	"instance_log_disconnections_disabled": {"instances"},
+	"instance_vpc_sc_missing": {"vpc_perimeters"},
+	"instance_private_ip_missing": {"instances"},
+	"instance_backup_not_cmek": {"instances"},
+	"instance_password_policy_weak": {"instances"},
+	"instance_external_scripts_enabled": {"instances"},
+}
+
+
+def runCmdRaw(cmdArgs, timeout=60):
+	try:
+		result = subprocess.run(cmdArgs, capture_output=True, text=True, timeout=timeout)
+	except subprocess.TimeoutExpired:
+		return None, f"Timeout after {timeout}s: {' '.join(cmdArgs)}"
+	except Exception as err:
+		return None, f"Command failed: {' '.join(cmdArgs)} | {err}"
+
+	if result.returncode != 0:
+		stderr = (result.stderr or "").strip()
+		return None, f"Exit {result.returncode}: {' '.join(cmdArgs)} | {stderr}"
+
+	return (result.stdout or "").strip(), None
+
+
+def runCmdJson(cmdArgs, expect="list", timeout=60, errors=None, label=""):
+	defaultValue = [] if expect == "list" else {}
+	output, err = runCmdRaw(cmdArgs, timeout=timeout)
+	if err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: {err}")
+		return defaultValue
+	if not output:
+		return defaultValue
+	try:
+		parsed = json.loads(output)
+	except json.JSONDecodeError as err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: invalid JSON ({err})")
+		return defaultValue
+
+	if expect == "list" and not isinstance(parsed, list):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected list JSON")
+		return defaultValue
+	if expect == "dict" and not isinstance(parsed, dict):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected dict JSON")
+		return defaultValue
+	return parsed
+
+
+def runCmdJsonWithSpinner(cmdArgs, expect="list", timeout=60, errors=None, label="", showProgress=True):
+	defaultValue = [] if expect == "list" else {}
+	result = {"data": defaultValue}
+	isTty = sys.stdout.isatty()
+	start = time.time()
+
+	def worker():
+		result["data"] = runCmdJson(
+			cmdArgs,
+			expect=expect,
+			timeout=timeout,
+			errors=errors,
+			label=label,
+		)
+
+	thread = threading.Thread(target=worker, daemon=True)
+	thread.start()
+
+	if showProgress and isTty:
+		frames = ["|", "/", "-", "\\"]
+		frameIndex = 0
+		while thread.is_alive():
+			elapsed = time.time() - start
+			print(f"\r      {label} ... {frames[frameIndex % len(frames)]} {elapsed:.1f}s", end="", flush=True)
+			frameIndex += 1
+			thread.join(0.1)
+		thread.join()
+		elapsed = time.time() - start
+		print(f"\r      {label} done in {elapsed:.1f}s{' ' * 24}")
+	else:
+		print(f"      {label} started")
+		thread.join()
+		elapsed = time.time() - start
+		print(f"      {label} done in {elapsed:.1f}s")
+
+	return result["data"]
+
 
 # Print script banner
 def printBanner():
@@ -156,6 +264,7 @@ def printBanner():
 	print("GCP CLOUD SQL SECURITY SCANNER")
 	print(f"Scan Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 	print("=" * 70)
+
 
 # Print all tests that will be executed
 def printTests():
@@ -168,418 +277,427 @@ def printTests():
 		print()
 	print("-" * 70)
 
+
 # Get list of projects to scan
 def getProjects(specificProject=None):
 	if specificProject:
 		return [specificProject]
-	projectsOutput = runCmd("gcloud projects list --format='value(projectId)'")
+	projectsOutput, _ = runCmdRaw(["gcloud", "projects", "list", "--format=value(projectId)"])
 	if not projectsOutput:
 		return []
 	return projectsOutput.strip().split("\n")
+
 
 # Get database type from instance version
 def getDatabaseType(instance):
 	version = instance.get("databaseVersion", "").upper()
 	if "MYSQL" in version:
 		return "MYSQL"
-	elif "POSTGRES" in version:
+	if "POSTGRES" in version:
 		return "POSTGRESQL"
-	elif "SQLSERVER" in version:
+	if "SQLSERVER" in version:
 		return "SQLSERVER"
 	return "UNKNOWN"
 
-# SQL-001: Check for Cloud SQL instances with public IP addresses
-def testInstancePublicIp(project, instances):
+
+def getTestDependencies(selectedTests):
+	deps = set()
+	for testKey in selectedTests:
+		deps.update(TEST_DEPENDENCIES.get(testKey, set()))
+	return deps
+
+
+def collectCoreData(ctx, deps):
+	project = ctx["project"]
+	errors = ctx["errors"]
+	steps = []
+	if "instances" in deps:
+		steps.append("instances")
+	if "vpc_perimeters" in deps:
+		steps.append("vpc_perimeters")
+
+	for step in tqdm(steps, desc="    Core collection", unit="step", leave=False):
+		if step == "instances":
+			ctx["instances"] = runCmdJsonWithSpinner(
+				["gcloud", "sql", "instances", "list", f"--project={project}", "--format=json"],
+				expect="list",
+				errors=errors,
+				label="sql.instances.list",
+			)
+		elif step == "vpc_perimeters":
+			ctx["vpc_perimeters"] = runCmdJsonWithSpinner(
+				["gcloud", "access-context-manager", "perimeters", "list", "--format=json"],
+				expect="list",
+				errors=errors,
+				label="acm.perimeters.list",
+			)
+
+
+# SQL-001
+
+def evaluateInstancePublicIp(ctx):
 	findings = []
-	for instance in instances:
-		name        = instance.get("name", "")
-		ipAddresses = instance.get("ipAddresses", [])
-		
-		for ip in ipAddresses:
+	for instance in ctx["instances"]:
+		for ip in instance.get("ipAddresses", []):
 			if ip.get("type") == "PRIMARY":
 				findings.append({
-					"resource": name,
-					"project": project,
+					"resource": instance.get("name", ""),
+					"project": ctx["project"],
 					"public_ip": ip.get("ipAddress"),
-					"issue": "Instance has public IP address"
+					"issue": "Instance has public IP address",
 				})
 	return findings
 
-# SQL-002: Check for instances not requiring SSL for connections
-def testInstanceSslNotRequired(project, instances):
+
+# SQL-002
+
+def evaluateInstanceSslNotRequired(ctx):
 	findings = []
-	for instance in instances:
-		name     = instance.get("name", "")
-		settings = instance.get("settings", {})
-		ipConfig = settings.get("ipConfiguration", {})
-		
+	for instance in ctx["instances"]:
+		ipConfig = instance.get("settings", {}).get("ipConfiguration", {})
 		if not ipConfig.get("requireSsl", False):
 			findings.append({
-				"resource": name,
-				"project": project,
-				"issue": "SSL is not required for connections"
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
+				"issue": "SSL is not required for connections",
 			})
 	return findings
 
-# SQL-003: Check instances with overly permissive authorized networks
-def testInstanceNoAuthorizedNetworks(project, instances):
+
+# SQL-003
+
+def evaluateInstanceNoAuthorizedNetworks(ctx):
 	findings = []
-	for instance in instances:
-		name     = instance.get("name", "")
-		settings = instance.get("settings", {})
-		ipConfig = settings.get("ipConfiguration", {})
-		
-		authorizedNetworks = ipConfig.get("authorizedNetworks", [])
-		for network in authorizedNetworks:
-			cidr = network.get("value", "")
-			if cidr == "0.0.0.0/0":
+	for instance in ctx["instances"]:
+		ipConfig = instance.get("settings", {}).get("ipConfiguration", {})
+		for network in ipConfig.get("authorizedNetworks", []):
+			if network.get("value", "") == "0.0.0.0/0":
 				findings.append({
-					"resource": name,
-					"project": project,
-					"authorized_network": cidr,
-					"issue": "Authorized network allows all IPs (0.0.0.0/0)"
+					"resource": instance.get("name", ""),
+					"project": ctx["project"],
+					"authorized_network": "0.0.0.0/0",
+					"issue": "Authorized network allows all IPs (0.0.0.0/0)",
 				})
 	return findings
 
-# SQL-004: Check for instances without automated backups enabled
-def testInstanceBackupDisabled(project, instances):
+
+# SQL-004
+
+def evaluateInstanceBackupDisabled(ctx):
 	findings = []
-	for instance in instances:
-		name         = instance.get("name", "")
-		settings     = instance.get("settings", {})
-		backupConfig = settings.get("backupConfiguration", {})
-		
+	for instance in ctx["instances"]:
+		backupConfig = instance.get("settings", {}).get("backupConfiguration", {})
 		if not backupConfig.get("enabled", False):
 			findings.append({
-				"resource": name,
-				"project": project,
-				"issue": "Automated backups are not enabled"
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
+				"issue": "Automated backups are not enabled",
 			})
 	return findings
 
-# SQL-005: Check MySQL instances without binary logging
-def testInstanceBinaryLoggingDisabled(project, instances):
+
+# SQL-005
+
+def evaluateInstanceBinaryLoggingDisabled(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType != "MYSQL":
 			continue
-		
-		settings     = instance.get("settings", {})
-		backupConfig = settings.get("backupConfiguration", {})
-		
+		backupConfig = instance.get("settings", {}).get("backupConfiguration", {})
 		if not backupConfig.get("binaryLogEnabled", False):
 			findings.append({
-				"resource": name,
-				"project": project,
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
 				"database_type": dbType,
-				"issue": "Binary logging is not enabled (required for point-in-time recovery)"
+				"issue": "Binary logging is not enabled (required for point-in-time recovery)",
 			})
 	return findings
 
-# SQL-006: Check SQL Server instances for contained database authentication
-def testInstanceContainedDatabaseAuth(project, instances):
+
+# SQL-006
+
+def evaluateInstanceContainedDatabaseAuth(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType != "SQLSERVER":
 			continue
-		
-		settings      = instance.get("settings", {})
-		databaseFlags = settings.get("databaseFlags", [])
-		
-		containedAuthEnabled = False
-		for flag in databaseFlags:
-			if flag.get("name") == "contained database authentication":
-				if flag.get("value", "").lower() == "on":
-					containedAuthEnabled = True
-					break
-		
-		if containedAuthEnabled:
+		contained = False
+		for flag in instance.get("settings", {}).get("databaseFlags", []):
+			if flag.get("name") == "contained database authentication" and flag.get("value", "").lower() == "on":
+				contained = True
+				break
+		if contained:
 			findings.append({
-				"resource": name,
-				"project": project,
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
 				"database_type": dbType,
-				"issue": "Contained database authentication is enabled"
+				"issue": "Contained database authentication is enabled",
 			})
 	return findings
 
-# SQL-007: Check SQL Server instances for cross database ownership chaining
-def testInstanceCrossDbOwnershipChaining(project, instances):
+
+# SQL-007
+
+def evaluateInstanceCrossDbOwnershipChaining(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType != "SQLSERVER":
 			continue
-		
-		settings      = instance.get("settings", {})
-		databaseFlags = settings.get("databaseFlags", [])
-		
-		crossDbEnabled = False
-		for flag in databaseFlags:
-			if flag.get("name") == "cross db ownership chaining":
-				if flag.get("value", "").lower() == "on":
-					crossDbEnabled = True
-					break
-		
-		if crossDbEnabled:
+		enabled = False
+		for flag in instance.get("settings", {}).get("databaseFlags", []):
+			if flag.get("name") == "cross db ownership chaining" and flag.get("value", "").lower() == "on":
+				enabled = True
+				break
+		if enabled:
 			findings.append({
-				"resource": name,
-				"project": project,
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
 				"database_type": dbType,
-				"issue": "Cross database ownership chaining is enabled"
+				"issue": "Cross database ownership chaining is enabled",
 			})
 	return findings
 
-# SQL-008: Check for instances not using IAM database authentication
-def testInstanceNoIamAuth(project, instances):
+
+# SQL-008
+
+def evaluateInstanceNoIamAuth(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType not in ["MYSQL", "POSTGRESQL"]:
 			continue
-		
-		settings      = instance.get("settings", {})
-		databaseFlags = settings.get("databaseFlags", [])
-		
 		iamAuthEnabled = False
-		for flag in databaseFlags:
-			if flag.get("name") == "cloudsql.iam_authentication":
-				if flag.get("value", "").lower() == "on":
-					iamAuthEnabled = True
-					break
-		
+		for flag in instance.get("settings", {}).get("databaseFlags", []):
+			if flag.get("name") == "cloudsql.iam_authentication" and flag.get("value", "").lower() == "on":
+				iamAuthEnabled = True
+				break
 		if not iamAuthEnabled:
 			findings.append({
-				"resource": name,
-				"project": project,
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
 				"database_type": dbType,
-				"issue": "IAM database authentication is not enabled"
+				"issue": "IAM database authentication is not enabled",
 			})
 	return findings
 
-# SQL-009: Check for instances without proper audit logging flags
-def testInstanceAuditLoggingDisabled(project, instances):
+
+# SQL-009
+
+def evaluateInstanceAuditLoggingDisabled(ctx):
 	findings = []
-	for instance in instances:
-		name          = instance.get("name", "")
-		dbType        = getDatabaseType(instance)
-		settings      = instance.get("settings", {})
-		databaseFlags = settings.get("databaseFlags", [])
-		
-		flagDict = {f.get("name"): f.get("value") for f in databaseFlags}
-		
-		if dbType == "POSTGRESQL":
-			if "cloudsql.enable_pgaudit" not in flagDict or flagDict.get("cloudsql.enable_pgaudit", "").lower() != "on":
-				findings.append({
-					"resource": name,
-					"project": project,
-					"database_type": dbType,
-					"issue": "pgAudit extension is not enabled for query-level auditing"
-				})
+	for instance in ctx["instances"]:
+		dbType = getDatabaseType(instance)
+		if dbType != "POSTGRESQL":
+			continue
+		flags = {f.get("name"): f.get("value") for f in instance.get("settings", {}).get("databaseFlags", [])}
+		if flags.get("cloudsql.enable_pgaudit", "").lower() != "on":
+			findings.append({
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
+				"database_type": dbType,
+				"issue": "pgAudit extension is not enabled for query-level auditing",
+			})
 	return findings
 
-# SQL-010: Check MySQL instances for local_infile flag enabled
-def testInstanceLocalInfileEnabled(project, instances):
+
+# SQL-010
+
+def evaluateInstanceLocalInfileEnabled(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType != "MYSQL":
 			continue
-		
-		settings      = instance.get("settings", {})
-		databaseFlags = settings.get("databaseFlags", [])
-		
-		for flag in databaseFlags:
-			if flag.get("name") == "local_infile":
-				if flag.get("value", "").lower() == "on":
-					findings.append({
-						"resource": name,
-						"project": project,
-						"database_type": dbType,
-						"issue": "local_infile is enabled - allows reading server files via SQL"
-					})
-					break
+		for flag in instance.get("settings", {}).get("databaseFlags", []):
+			if flag.get("name") == "local_infile" and flag.get("value", "").lower() == "on":
+				findings.append({
+					"resource": instance.get("name", ""),
+					"project": ctx["project"],
+					"database_type": dbType,
+					"issue": "local_infile is enabled - allows reading server files via SQL",
+				})
+				break
 	return findings
 
-# SQL-011: Check PostgreSQL instances for log_connections flag
-def testInstanceLogConnectionsDisabled(project, instances):
+
+# SQL-011
+
+def evaluateInstanceLogConnectionsDisabled(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType != "POSTGRESQL":
 			continue
-		
-		settings      = instance.get("settings", {})
-		databaseFlags = settings.get("databaseFlags", [])
-		
-		logConnectionsEnabled = False
-		for flag in databaseFlags:
-			if flag.get("name") == "log_connections":
-				if flag.get("value", "").lower() == "on":
-					logConnectionsEnabled = True
-					break
-		
-		if not logConnectionsEnabled:
+		enabled = False
+		for flag in instance.get("settings", {}).get("databaseFlags", []):
+			if flag.get("name") == "log_connections" and flag.get("value", "").lower() == "on":
+				enabled = True
+				break
+		if not enabled:
 			findings.append({
-				"resource": name,
-				"project": project,
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
 				"database_type": dbType,
-				"issue": "log_connections is not enabled - cannot track connection attempts"
+				"issue": "log_connections is not enabled - cannot track connection attempts",
 			})
 	return findings
 
-# SQL-012: Check PostgreSQL instances for log_disconnections flag
-def testInstanceLogDisconnectionsDisabled(project, instances):
+
+# SQL-012
+
+def evaluateInstanceLogDisconnectionsDisabled(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType != "POSTGRESQL":
 			continue
-		
-		settings      = instance.get("settings", {})
-		databaseFlags = settings.get("databaseFlags", [])
-		
-		logDisconnectionsEnabled = False
-		for flag in databaseFlags:
-			if flag.get("name") == "log_disconnections":
-				if flag.get("value", "").lower() == "on":
-					logDisconnectionsEnabled = True
-					break
-		
-		if not logDisconnectionsEnabled:
+		enabled = False
+		for flag in instance.get("settings", {}).get("databaseFlags", []):
+			if flag.get("name") == "log_disconnections" and flag.get("value", "").lower() == "on":
+				enabled = True
+				break
+		if not enabled:
 			findings.append({
-				"resource": name,
-				"project": project,
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
 				"database_type": dbType,
-				"issue": "log_disconnections is not enabled - cannot track session durations"
+				"issue": "log_disconnections is not enabled - cannot track session durations",
 			})
 	return findings
 
-# SQL-013: Check if Cloud SQL is protected by VPC Service Controls
-def testInstanceVpcScMissing(project):
+
+# SQL-013
+
+def evaluateInstanceVpcScMissing(ctx):
 	findings = []
-	
-	perimeterJson = runCmd(
-		f"gcloud access-context-manager perimeters list --format=json 2>/dev/null"
-	)
-	
 	projectProtected = False
-	if perimeterJson:
-		try:
-			perimeters = json.loads(perimeterJson)
-			for perimeter in perimeters:
-				resources          = perimeter.get("status", {}).get("resources", [])
-				restrictedServices = perimeter.get("status", {}).get("restrictedServices", [])
-				for resource in resources:
-					if project in resource:
-						if "sqladmin.googleapis.com" in restrictedServices:
-							projectProtected = True
-							break
-		except json.JSONDecodeError:
-			pass
-	
+	for perimeter in ctx["vpc_perimeters"]:
+		resources = perimeter.get("status", {}).get("resources", [])
+		restrictedServices = perimeter.get("status", {}).get("restrictedServices", [])
+		if any(ctx["project"] in resource for resource in resources) and "sqladmin.googleapis.com" in restrictedServices:
+			projectProtected = True
+			break
 	if not projectProtected:
 		findings.append({
-			"resource": project,
-			"project": project,
-			"issue": "Project is not protected by VPC Service Controls for Cloud SQL"
+			"resource": ctx["project"],
+			"project": ctx["project"],
+			"issue": "Project is not protected by VPC Service Controls for Cloud SQL",
 		})
 	return findings
 
-# SQL-014: Check for instances without private IP configured
-def testInstancePrivateIpMissing(project, instances):
+
+# SQL-014
+
+def evaluateInstancePrivateIpMissing(ctx):
 	findings = []
-	for instance in instances:
-		name     = instance.get("name", "")
-		settings = instance.get("settings", {})
-		ipConfig = settings.get("ipConfiguration", {})
-		
-		privateNetwork = ipConfig.get("privateNetwork", "")
+	for instance in ctx["instances"]:
+		privateNetwork = instance.get("settings", {}).get("ipConfiguration", {}).get("privateNetwork", "")
 		if not privateNetwork:
 			findings.append({
-				"resource": name,
-				"project": project,
-				"issue": "Instance does not have private IP configured"
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
+				"issue": "Instance does not have private IP configured",
 			})
 	return findings
 
-# SQL-015: Check for instances with backups not using CMEK encryption
-def testInstanceBackupNotCmek(project, instances):
+
+# SQL-015
+
+def evaluateInstanceBackupNotCmek(ctx):
 	findings = []
-	for instance in instances:
-		name           = instance.get("name", "")
-		diskEncryption = instance.get("diskEncryptionConfiguration", {})
-		kmsKey         = diskEncryption.get("kmsKeyName", "")
-		
+	for instance in ctx["instances"]:
+		kmsKey = instance.get("diskEncryptionConfiguration", {}).get("kmsKeyName", "")
 		if not kmsKey:
 			findings.append({
-				"resource": name,
-				"project": project,
-				"issue": "Instance and backups not using CMEK encryption"
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
+				"issue": "Instance and backups not using CMEK encryption",
 			})
 	return findings
 
-# SQL-016: Check SQL Server instances for weak password policy settings
-def testInstancePasswordPolicyWeak(project, instances):
+
+# SQL-016
+
+def evaluateInstancePasswordPolicyWeak(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType != "SQLSERVER":
 			continue
-		
-		settings                 = instance.get("settings", {})
-		passwordValidationPolicy = settings.get("passwordValidationPolicy", {})
-		
-		if not passwordValidationPolicy.get("enablePasswordPolicy", False):
+		policy = instance.get("settings", {}).get("passwordValidationPolicy", {})
+		if not policy.get("enablePasswordPolicy", False):
 			findings.append({
-				"resource": name,
-				"project": project,
+				"resource": instance.get("name", ""),
+				"project": ctx["project"],
 				"database_type": dbType,
-				"issue": "Password validation policy is not enabled"
+				"issue": "Password validation policy is not enabled",
 			})
 	return findings
 
-# SQL-017: Check SQL Server instances for external scripts enabled
-def testInstanceExternalScriptsEnabled(project, instances):
+
+# SQL-017
+
+def evaluateInstanceExternalScriptsEnabled(ctx):
 	findings = []
-	for instance in instances:
-		name   = instance.get("name", "")
+	for instance in ctx["instances"]:
 		dbType = getDatabaseType(instance)
-		
 		if dbType != "SQLSERVER":
 			continue
-		
-		settings      = instance.get("settings", {})
-		databaseFlags = settings.get("databaseFlags", [])
-		
-		for flag in databaseFlags:
-			if flag.get("name") == "external scripts enabled":
-				if flag.get("value", "").lower() == "on":
-					findings.append({
-						"resource": name,
-						"project": project,
-						"database_type": dbType,
-						"issue": "External scripts enabled - allows code execution via SQL"
-					})
-					break
+		for flag in instance.get("settings", {}).get("databaseFlags", []):
+			if flag.get("name") == "external scripts enabled" and flag.get("value", "").lower() == "on":
+				findings.append({
+					"resource": instance.get("name", ""),
+					"project": ctx["project"],
+					"database_type": dbType,
+					"issue": "External scripts enabled - allows code execution via SQL",
+				})
+				break
 	return findings
+
+
+TEST_EVALUATORS = {
+	"instance_public_ip": evaluateInstancePublicIp,
+	"instance_ssl_not_required": evaluateInstanceSslNotRequired,
+	"instance_no_authorized_networks": evaluateInstanceNoAuthorizedNetworks,
+	"instance_backup_disabled": evaluateInstanceBackupDisabled,
+	"instance_binary_logging_disabled": evaluateInstanceBinaryLoggingDisabled,
+	"instance_contained_database_auth": evaluateInstanceContainedDatabaseAuth,
+	"instance_cross_db_ownership_chaining": evaluateInstanceCrossDbOwnershipChaining,
+	"instance_no_iam_auth": evaluateInstanceNoIamAuth,
+	"instance_audit_logging_disabled": evaluateInstanceAuditLoggingDisabled,
+	"instance_local_infile_enabled": evaluateInstanceLocalInfileEnabled,
+	"instance_log_connections_disabled": evaluateInstanceLogConnectionsDisabled,
+	"instance_log_disconnections_disabled": evaluateInstanceLogDisconnectionsDisabled,
+	"instance_vpc_sc_missing": evaluateInstanceVpcScMissing,
+	"instance_private_ip_missing": evaluateInstancePrivateIpMissing,
+	"instance_backup_not_cmek": evaluateInstanceBackupNotCmek,
+	"instance_password_policy_weak": evaluateInstancePasswordPolicyWeak,
+	"instance_external_scripts_enabled": evaluateInstanceExternalScriptsEnabled,
+}
+
+
+def buildProjectContext(project, selectedTests, args):
+	ctx = {
+		"project": project,
+		"instances": [],
+		"vpc_perimeters": [],
+		"errors": [],
+		"profile": {},
+	}
+	deps = getTestDependencies(selectedTests)
+	start = time.time()
+	collectCoreData(ctx, deps)
+	ctx["profile"]["core_collection_s"] = time.time() - start
+	return ctx
+
+
+def runEvaluator(testKey, ctx):
+	evaluator = TEST_EVALUATORS[testKey]
+	return evaluator(ctx)
+
 
 # Save all findings to a CSV file
 def saveFindingsToCsv(allResults, csvFile):
@@ -599,15 +717,15 @@ def saveFindingsToCsv(allResults, csvFile):
 				"risk_reason": testInfo.get("risk_reason", ""),
 			})
 	if csvRows:
-		fieldnames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", 
-		              "project", "resource", "issue", "risk_reason"]
-		with open(csvFile, 'w', newline='') as f:
-			writer = csv.DictWriter(f, fieldnames=fieldnames)
+		fieldnames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", "project", "resource", "issue", "risk_reason"]
+		with open(csvFile, "w", newline="") as fileObj:
+			writer = csv.DictWriter(fileObj, fieldnames=fieldnames)
 			writer.writeheader()
 			writer.writerows(csvRows)
 		print(f"\n[+] Results saved to: {csvFile}")
 	else:
 		print(f"\n[+] No findings to save")
+
 
 def main():
 	parser = argparse.ArgumentParser(
@@ -625,107 +743,81 @@ Examples:
 	parser.add_argument("--list-tests", action="store_true", help="List all available tests")
 	parser.add_argument("--output", choices=["text", "json"], default="text", help="Output format")
 	parser.add_argument("--csv", help="Save results to CSV file (e.g., results.csv)")
+	parser.add_argument("--workers", type=int, default=4, help="Max concurrent gcloud collectors (default: 4)")
+	parser.add_argument("--profile", action="store_true", help="Print phase timing breakdown")
 	args = parser.parse_args()
 
 	if args.list_tests:
 		printTests()
 		return
+	if args.test and args.test not in TESTS:
+		print(f"ERROR: Unknown test: {args.test}")
+		return
+	if args.workers < 1:
+		print("ERROR: --workers must be >= 1")
+		return
 
 	printBanner()
 	printTests()
-	
 	projects = getProjects(args.project)
 	if not projects:
 		print("ERROR: No projects found.")
 		return
-
 	print(f"\nScanning {len(projects)} project(s)...\n")
 
 	allResults = {
 		"scan_time": datetime.now().isoformat(),
 		"projects_scanned": len(projects),
-		"findings": {}
+		"findings": {},
 	}
+	selectedTests = [key for key in TESTS if not args.test or args.test == key]
 
 	for project in projects:
-		print(f"\n{'='*70}")
-		print(f"PROJECT: {project}")
-		print(f"{'='*70}")
+		print(f"\n{'=' * 70}")
+		print(f"PROJECT: {project} | Cloud SQL Security")
+		print(f"{'=' * 70}")
 
-		# Fetch SQL instances
-		instancesJson = runCmd(f"gcloud sql instances list --project={project} --format=json 2>/dev/null")
-		instances     = json.loads(instancesJson) if instancesJson else []
-		print(f"  Found {len(instances)} Cloud SQL instance(s)")
-
-		if not instances:
+		ctx = buildProjectContext(project, selectedTests, args)
+		print(f"  Found {len(ctx['instances'])} Cloud SQL instance(s)")
+		if not ctx["instances"]:
 			print("  No instances to scan")
-			# Still run project-level VPC-SC test
-			if not args.test or args.test == "instance_vpc_sc_missing":
-				testInfo = TESTS["instance_vpc_sc_missing"]
-				print(f"\n  [{testInfo['id']}] Running: {testInfo['name']}...")
-				findings = testInstanceVpcScMissing(project)
-				if findings:
-					print(f"      FAIL: {len(findings)} finding(s)")
-					for f in findings:
-						print(f"        - {f.get('resource', 'N/A')}: {f.get('issue', '')}")
-				else:
-					print(f"      PASS: No issues found")
-				if "instance_vpc_sc_missing" not in allResults["findings"]:
-					allResults["findings"]["instance_vpc_sc_missing"] = []
-				allResults["findings"]["instance_vpc_sc_missing"].extend(findings)
-			continue
 
-		# Run tests
-		testFunctions = {
-			"instance_public_ip": (testInstancePublicIp, [project, instances]),
-			"instance_ssl_not_required": (testInstanceSslNotRequired, [project, instances]),
-			"instance_no_authorized_networks": (testInstanceNoAuthorizedNetworks, [project, instances]),
-			"instance_backup_disabled": (testInstanceBackupDisabled, [project, instances]),
-			"instance_binary_logging_disabled": (testInstanceBinaryLoggingDisabled, [project, instances]),
-			"instance_contained_database_auth": (testInstanceContainedDatabaseAuth, [project, instances]),
-			"instance_cross_db_ownership_chaining": (testInstanceCrossDbOwnershipChaining, [project, instances]),
-			"instance_no_iam_auth": (testInstanceNoIamAuth, [project, instances]),
-			"instance_audit_logging_disabled": (testInstanceAuditLoggingDisabled, [project, instances]),
-			"instance_local_infile_enabled": (testInstanceLocalInfileEnabled, [project, instances]),
-			"instance_log_connections_disabled": (testInstanceLogConnectionsDisabled, [project, instances]),
-			"instance_log_disconnections_disabled": (testInstanceLogDisconnectionsDisabled, [project, instances]),
-			"instance_vpc_sc_missing": (testInstanceVpcScMissing, [project]),
-			"instance_private_ip_missing": (testInstancePrivateIpMissing, [project, instances]),
-			"instance_backup_not_cmek": (testInstanceBackupNotCmek, [project, instances]),
-			"instance_password_policy_weak": (testInstancePasswordPolicyWeak, [project, instances]),
-			"instance_external_scripts_enabled": (testInstanceExternalScriptsEnabled, [project, instances]),
-		}
-
-		for testKey, (testFunc, testArgs) in testFunctions.items():
-			if args.test and args.test != testKey:
-				continue
-				
+		for testKey in selectedTests:
 			testInfo = TESTS[testKey]
 			print(f"\n  [{testInfo['id']}] Running: {testInfo['name']}...")
-			
-			findings = testFunc(*testArgs)
-			
+			start = time.time()
+			findings = runEvaluator(testKey, ctx)
+			elapsed = time.time() - start
 			if findings:
 				print(f"      FAIL: {len(findings)} finding(s)")
-				for f in findings:
-					print(f"        - {f.get('resource', 'N/A')}: {f.get('issue', '')}")
+				for finding in findings:
+					print(f"        - {finding.get('resource', 'N/A')}: {finding.get('issue', '')}")
 			else:
-				print(f"      PASS: No issues found")
-			
+				print("      PASS: No issues found")
+			if args.profile:
+				print(f"      eval_time={elapsed:.2f}s")
 			if testKey not in allResults["findings"]:
 				allResults["findings"][testKey] = []
 			allResults["findings"][testKey].extend(findings)
 
-	# Final Summary
+		if args.profile:
+			print("\n  Collection Profile:")
+			for phase, duration in ctx["profile"].items():
+				print(f"    - {phase}: {duration:.2f}s")
+		if ctx["errors"] and args.profile:
+			print("\n  Collector Warnings:")
+			for err in ctx["errors"][:10]:
+				print(f"    - {err}")
+			if len(ctx["errors"]) > 10:
+				print(f"    - ... {len(ctx['errors']) - 10} more")
+
 	print("\n" + "=" * 70)
 	print("SCAN SUMMARY")
 	print("=" * 70)
-	
-	totalFindings = sum(len(f) for f in allResults["findings"].values())
+	totalFindings = sum(len(items) for items in allResults["findings"].values())
 	print(f"\nTotal Findings: {totalFindings}")
 	print(f"Projects Scanned: {allResults['projects_scanned']}")
 	print()
-	
 	for testKey, findings in allResults["findings"].items():
 		if findings:
 			testInfo = TESTS[testKey]
@@ -733,9 +825,9 @@ Examples:
 
 	if args.output == "json":
 		print("\n" + json.dumps(allResults, indent=2))
-
 	if args.csv:
 		saveFindingsToCsv(allResults, args.csv)
+
 
 if __name__ == "__main__":
 	main()

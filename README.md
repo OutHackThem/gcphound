@@ -258,6 +258,10 @@ python3 gcp_audit.py --project my-project-prod --skip-html --skip-json
     - audit_report.html
 ```
 
+**Completion Summary:**
+
+![GCP Audit Completion](docs/images/gcp_audit_complete.jpg)
+
 ### Output Structure
 
 The orchestrator creates a timestamped directory containing:

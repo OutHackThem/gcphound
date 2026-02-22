@@ -1,10 +1,20 @@
 #!/usr/bin/env python3
 
-import json
 import argparse
-import subprocess
 import csv
+import json
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+
+# Optional progress bar - falls back to no-op if tqdm not installed
+try:
+	from tqdm import tqdm
+except ImportError:
+	def tqdm(iterable, **kwargs):
+		return iterable
+	tqdm.write = print
 
 TESTS = {
 	"firewall_allow_all": {
@@ -105,51 +115,163 @@ TESTS = {
 	}
 }
 
-# Execute a shell command and return output
-def runCmd(cmd):
-	result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-	return result.stdout.strip() if result.returncode == 0 else None
+TEST_DEPENDENCIES = {
+	"firewall_allow_all": {"firewalls"},
+	"firewall_ssh_open": {"firewalls"},
+	"firewall_rdp_open": {"firewalls"},
+	"firewall_database_open": {"firewalls"},
+	"firewall_admin_ports_open": {"firewalls"},
+	"ssl_policy_weak_tls": {"ssl_policies", "https_proxies"},
+	"load_balancer_http_enabled": {"http_proxies"},
+	"backend_service_no_iap": {"backend_services"},
+	"backend_no_cloud_armor": {"backend_services"},
+	"vpc_peering_external": {"networks", "ancestors"},
+	"firewall_egress_unrestricted": {"firewalls"},
+	"firewall_high_priority_allow": {"firewalls"},
+}
+
+
+# Execute shell command and return output/error
+
+def runCmdRaw(cmdArgs, timeout=60):
+	try:
+		result = subprocess.run(cmdArgs, capture_output=True, text=True, timeout=timeout)
+	except subprocess.TimeoutExpired:
+		return None, f"Timeout after {timeout}s: {' '.join(cmdArgs)}"
+	except Exception as err:
+		return None, f"Command failed: {' '.join(cmdArgs)} | {err}"
+
+	if result.returncode != 0:
+		stderr = (result.stderr or "").strip()
+		return None, f"Exit {result.returncode}: {' '.join(cmdArgs)} | {stderr}"
+
+	return (result.stdout or "").strip(), None
+
+
+# Execute command and parse JSON response
+
+def runCmdJson(cmdArgs, expect="list", timeout=60, errors=None, label=""):
+	defaultValue = [] if expect == "list" else {}
+	output, err = runCmdRaw(cmdArgs, timeout=timeout)
+	if err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: {err}")
+		return defaultValue
+	if not output:
+		return defaultValue
+
+	try:
+		parsed = json.loads(output)
+	except json.JSONDecodeError as err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: invalid JSON ({err})")
+		return defaultValue
+
+	if expect == "list" and not isinstance(parsed, list):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected list JSON")
+		return defaultValue
+	if expect == "dict" and not isinstance(parsed, dict):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected dict JSON")
+		return defaultValue
+	return parsed
+
 
 # Print script banner
+
 def printBanner():
 	print("=" * 70)
 	print("GCP NETWORK SECURITY SCANNER")
 	print(f"Scan Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 	print("=" * 70)
 
+
 # Print all tests that will be executed
+
 def printTests():
 	print("\nTESTS TO BE EXECUTED:")
 	print("-" * 70)
 	for testKey, testInfo in TESTS.items():
 		print(f"  [{testInfo['id']}] {testInfo['name']}")
-		print(f"		 Severity: {testInfo['severity']} | CIS: {testInfo['cis_benchmark']}")
-		print(f"		 {testInfo['description']}")
+		print(f"\t\t Severity: {testInfo['severity']} | CIS: {testInfo['cis_benchmark']}")
+		print(f"\t\t {testInfo['description']}")
 		print()
 	print("-" * 70)
 
+
 # Get list of projects to scan
+
 def getProjects(specificProject=None):
 	if specificProject:
 		return [specificProject]
-	projectsOutput = runCmd("gcloud projects list --format='value(projectId)'")
+	projectsOutput, _ = runCmdRaw(["gcloud", "projects", "list", "--format=value(projectId)"])
 	if not projectsOutput:
 		return []
 	return projectsOutput.strip().split("\n")
 
+
+# Resolve needed data dependencies from selected tests
+
+def getTestDependencies(selectedTests):
+	deps = set()
+	for testKey in selectedTests:
+		deps.update(TEST_DEPENDENCIES.get(testKey, set()))
+	return deps
+
+
+# Collect project-level network datasets once per project
+
+def collectCoreNetworkData(ctx, neededDeps, workers):
+	project = ctx["project"]
+	errors = ctx["errors"]
+	collectors = []
+
+	if "firewalls" in neededDeps:
+		collectors.append(("firewalls", ["gcloud", "compute", "firewall-rules", "list", f"--project={project}", "--format=json"], "compute.firewall-rules.list", "list"))
+	if "ssl_policies" in neededDeps:
+		collectors.append(("ssl_policies", ["gcloud", "compute", "ssl-policies", "list", f"--project={project}", "--format=json"], "compute.ssl-policies.list", "list"))
+	if "https_proxies" in neededDeps:
+		collectors.append(("https_proxies", ["gcloud", "compute", "target-https-proxies", "list", f"--project={project}", "--format=json"], "compute.target-https-proxies.list", "list"))
+	if "http_proxies" in neededDeps:
+		collectors.append(("http_proxies", ["gcloud", "compute", "target-http-proxies", "list", f"--project={project}", "--format=json"], "compute.target-http-proxies.list", "list"))
+	if "backend_services" in neededDeps:
+		collectors.append(("backend_services", ["gcloud", "compute", "backend-services", "list", f"--project={project}", "--format=json"], "compute.backend-services.list", "list"))
+	if "networks" in neededDeps:
+		collectors.append(("networks", ["gcloud", "compute", "networks", "list", f"--project={project}", "--format=json"], "compute.networks.list", "list"))
+	if "ancestors" in neededDeps:
+		collectors.append(("ancestors", ["gcloud", "projects", "get-ancestors", project, "--format=json"], "projects.get-ancestors", "list"))
+
+	if not collectors:
+		return
+
+	def fetch(key, cmdArgs, label, expect):
+		return key, runCmdJson(cmdArgs, expect=expect, errors=errors, label=label)
+
+	with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+		futures = {
+			executor.submit(fetch, key, cmdArgs, label, expect): key
+			for key, cmdArgs, label, expect in collectors
+		}
+		for future in tqdm(as_completed(futures), total=len(futures), desc="    Collecting network data", unit="item", leave=False):
+			key, data = future.result()
+			ctx[key] = data
+
+
 # Check if a specific port is allowed in firewall rules
+
 def checkPortInRules(allowedRules, targetPort):
 	for rule in allowedRules:
-		ip_protocol = rule.get("IPProtocol", "")
+		ipProtocol = rule.get("IPProtocol", "")
 		ports = rule.get("ports", [])
-		
-		if ip_protocol == "all":
+
+		if ipProtocol == "all":
 			return True
-		if ip_protocol in ["tcp", "udp"]:
-			if not ports:  # All ports allowed
+		if ipProtocol in ["tcp", "udp"]:
+			if not ports:
 				return True
 			for port in ports:
-				if "-" in str(port):  # Port range
+				if "-" in str(port):
 					start, end = port.split("-")
 					if int(start) <= targetPort <= int(end):
 						return True
@@ -159,10 +281,10 @@ def checkPortInRules(allowedRules, targetPort):
 
 
 # NET-001: Check for firewall rules allowing all traffic from 0.0.0.0/0
-def testFirewallAllowAll(project, firewalls):
+
+def evaluateFirewallAllowAll(ctx):
 	findings = []
-	
-	for fw in firewalls:
+	for fw in ctx["firewalls"]:
 		name         = fw.get("name", "")
 		fwId         = fw.get("id", "")
 		direction    = fw.get("direction", "")
@@ -170,11 +292,10 @@ def testFirewallAllowAll(project, firewalls):
 		allowed      = fw.get("allowed", [])
 		network      = fw.get("network", "").split("/")[-1]
 		disabled     = fw.get("disabled", False)
-		
+
 		if disabled:
 			continue
-		
-		# Check for rules that allow all protocols from anywhere
+
 		if "0.0.0.0/0" in sourceRanges and direction == "INGRESS":
 			for rule in allowed:
 				if rule.get("IPProtocol") == "all":
@@ -182,17 +303,18 @@ def testFirewallAllowAll(project, firewalls):
 						"resource": name,
 						"resourceId": fwId,
 						"network": network,
-						"project": project,
+						"project": ctx["project"],
 						"sourceRanges": ", ".join(sourceRanges),
 						"issue": f"CRITICAL: Firewall {name} allows ALL traffic from internet (0.0.0.0/0)"
 					})
 	return findings
 
+
 # NET-002: Check for firewall rules allowing SSH (22) from 0.0.0.0/0
-def testFirewallSshOpen(project, firewalls):
+
+def evaluateFirewallSshOpen(ctx):
 	findings = []
-	
-	for fw in firewalls:
+	for fw in ctx["firewalls"]:
 		name         = fw.get("name", "")
 		fwId         = fw.get("id", "")
 		direction    = fw.get("direction", "")
@@ -201,27 +323,27 @@ def testFirewallSshOpen(project, firewalls):
 		network      = fw.get("network", "").split("/")[-1]
 		targetTags   = fw.get("targetTags", [])
 		disabled     = fw.get("disabled", False)
-		
+
 		if disabled:
 			continue
-		
-		if "0.0.0.0/0" in sourceRanges and direction == "INGRESS":
-			if checkPortInRules(allowed, 22):
-				findings.append({
-					"resource": name,
-					"resourceId": fwId,
-					"network": network,
-					"targetTags": ", ".join(targetTags) if targetTags else "all instances",
-					"project": project,
-					"issue": f"SSH (port 22) exposed to internet on {network} - targets: {targetTags or 'all'}"
-				})
+
+		if "0.0.0.0/0" in sourceRanges and direction == "INGRESS" and checkPortInRules(allowed, 22):
+			findings.append({
+				"resource": name,
+				"resourceId": fwId,
+				"network": network,
+				"targetTags": ", ".join(targetTags) if targetTags else "all instances",
+				"project": ctx["project"],
+				"issue": f"SSH (port 22) exposed to internet on {network} - targets: {targetTags or 'all'}"
+			})
 	return findings
+
 
 # NET-003: Check for firewall rules allowing RDP (3389) from 0.0.0.0/0
-def testFirewallRdpOpen(project, firewalls):
+
+def evaluateFirewallRdpOpen(ctx):
 	findings = []
-	
-	for fw in firewalls:
+	for fw in ctx["firewalls"]:
 		name         = fw.get("name", "")
 		fwId         = fw.get("id", "")
 		direction    = fw.get("direction", "")
@@ -230,27 +352,27 @@ def testFirewallRdpOpen(project, firewalls):
 		network      = fw.get("network", "").split("/")[-1]
 		targetTags   = fw.get("targetTags", [])
 		disabled     = fw.get("disabled", False)
-		
+
 		if disabled:
 			continue
-		
-		if "0.0.0.0/0" in sourceRanges and direction == "INGRESS":
-			if checkPortInRules(allowed, 3389):
-				findings.append({
-					"resource": name,
-					"resourceId": fwId,
-					"network": network,
-					"targetTags": ", ".join(targetTags) if targetTags else "all instances",
-					"project": project,
-					"issue": f"CRITICAL: RDP (port 3389) exposed to internet - ransomware entry point"
-				})
+
+		if "0.0.0.0/0" in sourceRanges and direction == "INGRESS" and checkPortInRules(allowed, 3389):
+			findings.append({
+				"resource": name,
+				"resourceId": fwId,
+				"network": network,
+				"targetTags": ", ".join(targetTags) if targetTags else "all instances",
+				"project": ctx["project"],
+				"issue": "CRITICAL: RDP (port 3389) exposed to internet - ransomware entry point"
+			})
 	return findings
 
+
 # NET-004: Check for database ports open to internet
-def testFirewallDatabaseOpen(project, firewalls):
+
+def evaluateFirewallDatabaseOpen(ctx):
 	findings = []
-	
-	database_ports = {
+	databasePorts = {
 		3306: "MySQL",
 		5432: "PostgreSQL",
 		27017: "MongoDB",
@@ -262,8 +384,8 @@ def testFirewallDatabaseOpen(project, firewalls):
 		5984: "CouchDB",
 		9042: "Cassandra"
 	}
-	
-	for fw in firewalls:
+
+	for fw in ctx["firewalls"]:
 		name         = fw.get("name", "")
 		fwId         = fw.get("id", "")
 		direction    = fw.get("direction", "")
@@ -271,32 +393,33 @@ def testFirewallDatabaseOpen(project, firewalls):
 		allowed      = fw.get("allowed", [])
 		network      = fw.get("network", "").split("/")[-1]
 		disabled     = fw.get("disabled", False)
-		
+
 		if disabled:
 			continue
-		
+
 		if "0.0.0.0/0" in sourceRanges and direction == "INGRESS":
-			exposed_dbs = []
-			for port, db_name in database_ports.items():
+			exposedDbs = []
+			for port, dbName in databasePorts.items():
 				if checkPortInRules(allowed, port):
-					exposed_dbs.append(f"{db_name}:{port}")
-			
-			if exposed_dbs:
+					exposedDbs.append(f"{dbName}:{port}")
+
+			if exposedDbs:
 				findings.append({
 					"resource": name,
 					"resourceId": fwId,
 					"network": network,
-					"exposed_ports": ", ".join(exposed_dbs),
-					"project": project,
-					"issue": f"Database ports exposed to internet: {', '.join(exposed_dbs)}"
+					"exposed_ports": ", ".join(exposedDbs),
+					"project": ctx["project"],
+					"issue": f"Database ports exposed to internet: {', '.join(exposedDbs)}"
 				})
 	return findings
 
+
 # NET-005: Check for admin/management ports open to internet
-def testFirewallAdminPortsOpen(project, firewalls):
+
+def evaluateFirewallAdminPortsOpen(ctx):
 	findings = []
-	
-	admin_ports = {
+	adminPorts = {
 		6443: "Kubernetes API",
 		10250: "Kubelet API",
 		2375: "Docker (unencrypted)",
@@ -311,8 +434,8 @@ def testFirewallAdminPortsOpen(project, firewalls):
 		3000: "Grafana",
 		15672: "RabbitMQ Management"
 	}
-	
-	for fw in firewalls:
+
+	for fw in ctx["firewalls"]:
 		name         = fw.get("name", "")
 		fwId         = fw.get("id", "")
 		direction    = fw.get("direction", "")
@@ -320,224 +443,178 @@ def testFirewallAdminPortsOpen(project, firewalls):
 		allowed      = fw.get("allowed", [])
 		network      = fw.get("network", "").split("/")[-1]
 		disabled     = fw.get("disabled", False)
-		
+
 		if disabled:
 			continue
-		
+
 		if "0.0.0.0/0" in sourceRanges and direction == "INGRESS":
-			exposed_admin = []
-			for port, service in admin_ports.items():
+			exposedAdmin = []
+			for port, service in adminPorts.items():
 				if checkPortInRules(allowed, port):
-					exposed_admin.append(f"{service}:{port}")
-			
-			if exposed_admin:
+					exposedAdmin.append(f"{service}:{port}")
+
+			if exposedAdmin:
 				findings.append({
 					"resource": name,
 					"resourceId": fwId,
 					"network": network,
-					"exposed_ports": ", ".join(exposed_admin),
-					"project": project,
-					"issue": f"Admin ports exposed to internet: {', '.join(exposed_admin)}"
+					"exposed_ports": ", ".join(exposedAdmin),
+					"project": ctx["project"],
+					"issue": f"Admin ports exposed to internet: {', '.join(exposedAdmin)}"
 				})
 	return findings
 
+
 # NET-006: Check for weak TLS configurations
-def testSslPolicyWeakTls(project):
+
+def evaluateSslPolicyWeakTls(ctx):
 	findings = []
-	weak_tls_versions = ["TLS_1_0", "TLS_1_1"]
-	
-	# Check SSL policies
-	policies_json = runCmd(
-		f"gcloud compute ssl-policies list --project={project} --format=json 2>/dev/null"
-	)
-	policies = json.loads(policies_json) if policies_json else []
-	
-	for policy in policies:
-		name = policy.get("name", "")
-		policy_id = policy.get("id", "")
-		min_tls = policy.get("minTlsVersion", "")
-		profile = policy.get("profile", "")
-		
-		if min_tls in weak_tls_versions:
+	weakTlsVersions = ["TLS_1_0", "TLS_1_1"]
+
+	for policy in ctx["ssl_policies"]:
+		name     = policy.get("name", "")
+		policyId = policy.get("id", "")
+		minTls   = policy.get("minTlsVersion", "")
+		profile  = policy.get("profile", "")
+
+		if minTls in weakTlsVersions:
 			findings.append({
 				"resource": name,
-				"resourceId": policy_id,
-				"min_tls": min_tls,
-				"project": project,
-				"issue": f"SSL policy allows weak TLS {min_tls} - vulnerable to POODLE/BEAST"
+				"resourceId": policyId,
+				"min_tls": minTls,
+				"project": ctx["project"],
+				"issue": f"SSL policy allows weak TLS {minTls} - vulnerable to POODLE/BEAST"
 			})
-		
 		if profile == "COMPATIBLE":
 			findings.append({
 				"resource": name,
-				"resourceId": policy_id,
+				"resourceId": policyId,
 				"profile": profile,
-				"project": project,
-				"issue": f"SSL policy uses COMPATIBLE profile - allows weak ciphers"
+				"project": ctx["project"],
+				"issue": "SSL policy uses COMPATIBLE profile - allows weak ciphers"
 			})
-	
-	# Check HTTPS proxies without SSL policy (default allows TLS 1.0)
-	proxies_json = runCmd(
-		f"gcloud compute target-https-proxies list --project={project} --format=json 2>/dev/null"
-	)
-	proxies = json.loads(proxies_json) if proxies_json else []
-	
-	for proxy in proxies:
-		name = proxy.get("name", "")
-		proxy_id = proxy.get("id", "")
-		ssl_policy = proxy.get("sslPolicy", "")
-		
-		if not ssl_policy:
+
+	for proxy in ctx["https_proxies"]:
+		name      = proxy.get("name", "")
+		proxyId   = proxy.get("id", "")
+		sslPolicy = proxy.get("sslPolicy", "")
+
+		if not sslPolicy:
 			findings.append({
 				"resource": name,
-				"resourceId": proxy_id,
-				"project": project,
-				"issue": f"HTTPS proxy has no SSL policy - defaults to TLS 1.0 allowed"
+				"resourceId": proxyId,
+				"project": ctx["project"],
+				"issue": "HTTPS proxy has no SSL policy - defaults to TLS 1.0 allowed"
 			})
-	
+
 	return findings
+
 
 # NET-007: Check for load balancers accepting HTTP traffic
-def testLoadBalancerHttpEnabled(project):
+
+def evaluateLoadBalancerHttpEnabled(ctx):
 	findings = []
-	
-	# Check for HTTP target proxies (indicates HTTP is enabled)
-	http_proxies_json = runCmd(
-		f"gcloud compute target-http-proxies list --project={project} --format=json 2>/dev/null"
-	)
-	http_proxies = json.loads(http_proxies_json) if http_proxies_json else []
-	
-	for proxy in http_proxies:
-		name = proxy.get("name", "")
-		proxy_id = proxy.get("id", "")
-		url_map = proxy.get("urlMap", "").split("/")[-1]
-		
+	for proxy in ctx["http_proxies"]:
+		name    = proxy.get("name", "")
+		proxyId = proxy.get("id", "")
+		urlMap  = proxy.get("urlMap", "").split("/")[-1]
+
 		findings.append({
 			"resource": name,
-			"resourceId": proxy_id,
-			"url_map": url_map,
-			"project": project,
+			"resourceId": proxyId,
+			"url_map": urlMap,
+			"project": ctx["project"],
 			"issue": f"HTTP proxy {name} accepts unencrypted traffic - credentials can be intercepted"
 		})
-	
 	return findings
 
+
 # NET-008: Check for internet-facing backends without IAP
-def testBackendServiceNoIap(project):
+
+def evaluateBackendServiceNoIap(ctx):
 	findings = []
-	
-	backends_json = runCmd(
-		f"gcloud compute backend-services list --project={project} --format=json 2>/dev/null"
-	)
-	backends = json.loads(backends_json) if backends_json else []
-	
-	for backend in backends:
-		name = backend.get("name", "")
-		backend_id = backend.get("id", "")
-		iap = backend.get("iap", {})
-		load_balancing_scheme = backend.get("loadBalancingScheme", "")
-		
-		# Only check external load balancers
-		if load_balancing_scheme not in ["EXTERNAL", "EXTERNAL_MANAGED"]:
+	for backend in ctx["backend_services"]:
+		name                = backend.get("name", "")
+		backendId           = backend.get("id", "")
+		iap                 = backend.get("iap", {})
+		loadBalancingScheme = backend.get("loadBalancingScheme", "")
+
+		if loadBalancingScheme not in ["EXTERNAL", "EXTERNAL_MANAGED"]:
 			continue
-		
+
 		if not iap.get("enabled", False):
 			findings.append({
 				"resource": name,
-				"resourceId": backend_id,
-				"scheme": load_balancing_scheme,
-				"project": project,
+				"resourceId": backendId,
+				"scheme": loadBalancingScheme,
+				"project": ctx["project"],
 				"issue": f"External backend {name} has no IAP protection - relies only on app-level auth"
 			})
-	
 	return findings
+
 
 # NET-009: Check for internet-facing backends without Cloud Armor
-def testBackendNoCloudArmor(project):
+
+def evaluateBackendNoCloudArmor(ctx):
 	findings = []
-	
-	backends_json = runCmd(
-		f"gcloud compute backend-services list --project={project} --format=json 2>/dev/null"
-	)
-	backends = json.loads(backends_json) if backends_json else []
-	
-	for backend in backends:
-		name = backend.get("name", "")
-		backend_id = backend.get("id", "")
-		security_policy = backend.get("securityPolicy", "")
-		load_balancing_scheme = backend.get("loadBalancingScheme", "")
-		
-		# Only check external load balancers
-		if load_balancing_scheme not in ["EXTERNAL", "EXTERNAL_MANAGED"]:
+	for backend in ctx["backend_services"]:
+		name                = backend.get("name", "")
+		backendId           = backend.get("id", "")
+		securityPolicy      = backend.get("securityPolicy", "")
+		loadBalancingScheme = backend.get("loadBalancingScheme", "")
+
+		if loadBalancingScheme not in ["EXTERNAL", "EXTERNAL_MANAGED"]:
 			continue
-		
-		if not security_policy:
+
+		if not securityPolicy:
 			findings.append({
 				"resource": name,
-				"resourceId": backend_id,
-				"scheme": load_balancing_scheme,
-				"project": project,
+				"resourceId": backendId,
+				"scheme": loadBalancingScheme,
+				"project": ctx["project"],
 				"issue": f"External backend {name} has no Cloud Armor WAF - vulnerable to SQLi/XSS"
 			})
-	
 	return findings
+
 
 # NET-010: Check for VPC peering to external projects
-def testVpcPeeringExternal(project):
+
+def evaluateVpcPeeringExternal(ctx):
 	findings = []
-	
-	# Get organization ID to determine what's "external"
-	org_json = runCmd(
-		f"gcloud projects get-ancestors {project} --format=json 2>/dev/null"
-	)
-	org_id = ""
-	if org_json:
-		ancestors = json.loads(org_json)
-		for ancestor in ancestors:
-			if ancestor.get("type") == "organization":
-				org_id = ancestor.get("id", "")
-				break
-	
-	# Get VPC peering connections
-	networks_json = runCmd(
-		f"gcloud compute networks list --project={project} --format=json 2>/dev/null"
-	)
-	networks = json.loads(networks_json) if networks_json else []
-	
-	for network in networks:
-		network_name = network.get("name", "")
+	project = ctx["project"]
+
+	for network in ctx["networks"]:
+		networkName = network.get("name", "")
 		peerings = network.get("peerings", [])
-		
+
 		for peering in peerings:
-			peering_name = peering.get("name", "")
-			peer_network = peering.get("network", "")
+			peeringName = peering.get("name", "")
+			peerNetwork = peering.get("network", "")
 			state = peering.get("state", "")
-			
+
 			if state != "ACTIVE":
 				continue
-			
-			# Extract project from peer network URL
-			if "/projects/" in peer_network:
-				peer_project = peer_network.split("/projects/")[1].split("/")[0]
-				
-				# Check if peer project is external (not in same org or unknown)
-				if peer_project != project:
+
+			if "/projects/" in peerNetwork:
+				peerProject = peerNetwork.split("/projects/")[1].split("/")[0]
+				if peerProject != project:
 					findings.append({
-						"resource": f"{network_name}/{peering_name}",
-						"network": network_name,
-						"peer_project": peer_project,
-						"peer_network": peer_network.split("/")[-1],
+						"resource": f"{networkName}/{peeringName}",
+						"network": networkName,
+						"peer_project": peerProject,
+						"peer_network": peerNetwork.split("/")[-1],
 						"project": project,
-						"issue": f"VPC {network_name} peered to external project {peer_project} - lateral movement risk"
+						"issue": f"VPC {networkName} peered to external project {peerProject} - lateral movement risk"
 					})
-	
+
 	return findings
 
+
 # NET-011: Check for unrestricted egress rules
-def testFirewallEgressUnrestricted(project, firewalls):
+
+def evaluateFirewallEgressUnrestricted(ctx):
 	findings = []
-	
-	for fw in firewalls:
+	for fw in ctx["firewalls"]:
 		name       = fw.get("name", "")
 		fwId       = fw.get("id", "")
 		direction  = fw.get("direction", "")
@@ -546,44 +623,41 @@ def testFirewallEgressUnrestricted(project, firewalls):
 		network    = fw.get("network", "").split("/")[-1]
 		priority   = fw.get("priority", 1000)
 		disabled   = fw.get("disabled", False)
-		
+
 		if disabled:
 			continue
-		
-		# Check for egress rules allowing all to internet
+
 		if direction == "EGRESS" and "0.0.0.0/0" in destRanges:
 			for rule in allowed:
-				if rule.get("IPProtocol") == "all":
-					# Skip high priority rules (likely intentional)
-					if priority > 500:
-						findings.append({
-							"resource": name,
-							"resourceId": fwId,
-							"network": network,
-							"priority": priority,
-							"project": project,
-							"issue": f"Unrestricted egress to internet on {network} - data exfiltration possible"
-						})
+				if rule.get("IPProtocol") == "all" and priority > 500:
+					findings.append({
+						"resource": name,
+						"resourceId": fwId,
+						"network": network,
+						"priority": priority,
+						"project": ctx["project"],
+						"issue": f"Unrestricted egress to internet on {network} - data exfiltration possible"
+					})
 	return findings
 
+
 # NET-012: Check for high priority allow rules that may override security
-def testFirewallHighPriorityAllow(project, firewalls):
+
+def evaluateFirewallHighPriorityAllow(ctx):
 	findings = []
-	
-	for fw in firewalls:
+	for fw in ctx["firewalls"]:
 		name         = fw.get("name", "")
 		fwId         = fw.get("id", "")
 		direction    = fw.get("direction", "")
-		action = "ALLOW" if fw.get("allowed") else "DENY"
+		action       = "ALLOW" if fw.get("allowed") else "DENY"
 		priority     = fw.get("priority", 1000)
 		network      = fw.get("network", "").split("/")[-1]
 		sourceRanges = fw.get("sourceRanges", [])
 		disabled     = fw.get("disabled", False)
-		
+
 		if disabled:
 			continue
-		
-		# Flag very high priority (0-100) allow rules on ingress with broad sources
+
 		if priority <= 100 and action == "ALLOW" and direction == "INGRESS":
 			if "0.0.0.0/0" in sourceRanges or not sourceRanges:
 				findings.append({
@@ -592,21 +666,66 @@ def testFirewallHighPriorityAllow(project, firewalls):
 					"network": network,
 					"priority": priority,
 					"sourceRanges": ", ".join(sourceRanges) if sourceRanges else "all",
-					"project": project,
+					"project": ctx["project"],
 					"issue": f"High priority ({priority}) allow rule may override security deny rules"
 				})
-	
+
 	return findings
 
-# MAIN EXECUTION
+
+TEST_EVALUATORS = {
+	"firewall_allow_all": evaluateFirewallAllowAll,
+	"firewall_ssh_open": evaluateFirewallSshOpen,
+	"firewall_rdp_open": evaluateFirewallRdpOpen,
+	"firewall_database_open": evaluateFirewallDatabaseOpen,
+	"firewall_admin_ports_open": evaluateFirewallAdminPortsOpen,
+	"ssl_policy_weak_tls": evaluateSslPolicyWeakTls,
+	"load_balancer_http_enabled": evaluateLoadBalancerHttpEnabled,
+	"backend_service_no_iap": evaluateBackendServiceNoIap,
+	"backend_no_cloud_armor": evaluateBackendNoCloudArmor,
+	"vpc_peering_external": evaluateVpcPeeringExternal,
+	"firewall_egress_unrestricted": evaluateFirewallEgressUnrestricted,
+	"firewall_high_priority_allow": evaluateFirewallHighPriorityAllow,
+}
+
+
+# Build project context once and collect only required datasets
+
+def buildProjectContext(project, selectedTests, args):
+	ctx = {
+		"project": project,
+		"firewalls": [],
+		"ssl_policies": [],
+		"https_proxies": [],
+		"http_proxies": [],
+		"backend_services": [],
+		"networks": [],
+		"ancestors": [],
+		"errors": [],
+		"profile": {},
+	}
+	deps = getTestDependencies(selectedTests)
+	start = time.time()
+	collectCoreNetworkData(ctx, deps, args.workers)
+	ctx["profile"]["core_collection_s"] = time.time() - start
+	return ctx
+
+
+# Run evaluator for a selected test
+
+def runEvaluator(testKey, ctx):
+	evaluator = TEST_EVALUATORS[testKey]
+	return evaluator(ctx)
+
 
 # Save all findings to a CSV file
+
 def saveFindingsToCsv(allResults, csvFile):
-	csv_rows = []
+	csvRows = []
 	for testKey, findings in allResults["findings"].items():
 		testInfo = TESTS.get(testKey, {})
 		for finding in findings:
-			csv_rows.append({
+			csvRows.append({
 				"scan_time": allResults["scan_time"],
 				"test_id": testInfo.get("id", ""),
 				"test_name": testInfo.get("name", ""),
@@ -620,16 +739,17 @@ def saveFindingsToCsv(allResults, csvFile):
 				"issue": finding.get("issue", ""),
 				"risk_reason": testInfo.get("risk_reason", ""),
 			})
-	if csv_rows:
-		fieldnames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", 
-					  "project", "resource", "resourceId", "network", "exposed_ports", "issue", "risk_reason"]
-		with open(csvFile, 'w', newline='') as f:
-			writer = csv.DictWriter(f, fieldnames=fieldnames)
+	if csvRows:
+		fieldnames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", "project", "resource", "resourceId", "network", "exposed_ports", "issue", "risk_reason"]
+		with open(csvFile, "w", newline="") as fileObj:
+			writer = csv.DictWriter(fileObj, fieldnames=fieldnames)
 			writer.writeheader()
-			writer.writerows(csv_rows)
+			writer.writerows(csvRows)
 		print(f"\n[+] Results saved to: {csvFile}")
-	else:
-		print(f"\n[+] No findings to save")
+		return len(csvRows)
+	print("\n[+] No findings to save")
+	return 0
+
 
 def main():
 	parser = argparse.ArgumentParser(
@@ -647,15 +767,23 @@ Examples:
 	parser.add_argument("--list-tests", action="store_true", help="List all available tests")
 	parser.add_argument("--output", choices=["text", "json"], default="text", help="Output format")
 	parser.add_argument("--csv", help="Save results to CSV file (e.g., results.csv)")
+	parser.add_argument("--workers", type=int, default=4, help="Max concurrent gcloud collectors (default: 4)")
+	parser.add_argument("--profile", action="store_true", help="Print phase timing breakdown")
 	args = parser.parse_args()
 
 	if args.list_tests:
 		printTests()
 		return
+	if args.workers < 1:
+		print("ERROR: --workers must be >= 1")
+		return
+	if args.test and args.test not in TESTS:
+		print(f"ERROR: Unknown test: {args.test}")
+		return
 
 	printBanner()
 	printTests()
-	
+
 	projects = getProjects(args.project)
 	if not projects:
 		print("ERROR: No projects found.")
@@ -666,65 +794,60 @@ Examples:
 	allResults = {
 		"scan_time": datetime.now().isoformat(),
 		"projects_scanned": len(projects),
-		"findings": {}
+		"findings": {},
 	}
+	selectedTests = [key for key in TESTS if not args.test or args.test == key]
 
 	for project in projects:
-		print(f"\n{'='*70}")
-		print(f"PROJECT: {project}")
-		print(f"{'='*70}")
+		print(f"\n{'=' * 70}")
+		print(f"PROJECT: {project} | Network Security")
+		print(f"{'=' * 70}")
 
-		# Fetch firewalls
-		firewallsJson = runCmd(f"gcloud compute firewall-rules list --project={project} --format=json 2>/dev/null")
-		firewalls = json.loads(firewallsJson) if firewallsJson else []
-		print(f"  Found {len(firewalls)} firewall rule(s)")
+		ctx = buildProjectContext(project, selectedTests, args)
+		print(f"  Found {len(ctx['firewalls'])} firewall rule(s)")
 
-		# Run tests
-		testFunctions = {
-			"firewall_allow_all": (testFirewallAllowAll, [project, firewalls]),
-			"firewall_ssh_open": (testFirewallSshOpen, [project, firewalls]),
-			"firewall_rdp_open": (testFirewallRdpOpen, [project, firewalls]),
-			"firewall_database_open": (testFirewallDatabaseOpen, [project, firewalls]),
-			"firewall_admin_ports_open": (testFirewallAdminPortsOpen, [project, firewalls]),
-			"ssl_policy_weak_tls": (testSslPolicyWeakTls, [project]),
-			"load_balancer_http_enabled": (testLoadBalancerHttpEnabled, [project]),
-			"backend_service_no_iap": (testBackendServiceNoIap, [project]),
-			"backend_no_cloud_armor": (testBackendNoCloudArmor, [project]),
-			"vpc_peering_external": (testVpcPeeringExternal, [project]),
-			"firewall_egress_unrestricted": (testFirewallEgressUnrestricted, [project, firewalls]),
-			"firewall_high_priority_allow": (testFirewallHighPriorityAllow, [project, firewalls]),
-		}
-
-		for testKey, (testFunc, testArgs) in testFunctions.items():
-			if args.test and args.test != testKey:
-				continue
-				
+		for testKey in selectedTests:
 			testInfo = TESTS[testKey]
-			print(f"\n	[{testInfo['id']}] Running: {testInfo['name']}...")
-			
-			findings = testFunc(*testArgs)
-			
+			print(f"\n\t[{testInfo['id']}] Running: {testInfo['name']}...")
+			start = time.time()
+			findings = runEvaluator(testKey, ctx)
+			elapsed = time.time() - start
+
 			if findings:
-				print(f"	  FAIL: {len(findings)} finding(s)")
-				for f in findings:
-					print(f"		- {f.get('resource', 'N/A')}: {f.get('issue', '')}")
+				print(f"\t  FAIL: {len(findings)} finding(s)")
+				for finding in findings:
+					print(f"\t\t- {finding.get('resource', 'N/A')}: {finding.get('issue', '')}")
 			else:
-				print(f"	  PASS: No issues found")
-			
+				print("\t  PASS: No issues found")
+
+			if args.profile:
+				print(f"\t  eval_time={elapsed:.2f}s")
+
 			if testKey not in allResults["findings"]:
 				allResults["findings"][testKey] = []
 			allResults["findings"][testKey].extend(findings)
 
-	# Final Summary
+		if args.profile:
+			print("\n  Collection Profile:")
+			for phase, duration in ctx["profile"].items():
+				print(f"    - {phase}: {duration:.2f}s")
+
+		if ctx["errors"] and args.profile:
+			print("\n  Collector Warnings:")
+			for err in ctx["errors"][:10]:
+				print(f"    - {err}")
+			if len(ctx["errors"]) > 10:
+				print(f"    - ... {len(ctx['errors']) - 10} more")
+
 	print("\n" + "=" * 70)
 	print("SCAN SUMMARY")
 	print("=" * 70)
-	
-	total_findings = sum(len(f) for f in allResults["findings"].values())
-	print(f"\nTotal Findings: {total_findings}")
+
+	totalFindings = sum(len(items) for items in allResults["findings"].values())
+	print(f"\nTotal Findings: {totalFindings}")
 	print(f"Projects Scanned: {allResults['projects_scanned']}")
 	print()
-	
+
 	for testKey, findings in allResults["findings"].items():
 		if findings:
 			testInfo = TESTS[testKey]
@@ -732,9 +855,9 @@ Examples:
 
 	if args.output == "json":
 		print("\n" + json.dumps(allResults, indent=2))
-
 	if args.csv:
 		saveFindingsToCsv(allResults, args.csv)
+
 
 if __name__ == "__main__":
 	main()

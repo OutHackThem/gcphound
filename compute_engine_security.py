@@ -1,10 +1,20 @@
 #!/usr/bin/env python3
 
-import json
-import csv
 import argparse
+import csv
+import json
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+
+# Optional progress bar - falls back to no-op if tqdm not installed
+try:
+	from tqdm import tqdm
+except ImportError:
+	def tqdm(iterable, **kwargs):
+		return iterable
+	tqdm.write = print
 
 TESTS = {
 	"vm_public_ip": {
@@ -89,10 +99,61 @@ TESTS = {
 	}
 }
 
-# Execute a shell command and return output
-def runCmd(cmd):
-	result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-	return result.stdout.strip() if result.returncode == 0 else None
+TEST_DEPENDENCIES = {
+	"vm_public_ip": {"instances"},
+	"vm_default_service_account": {"instances"},
+	"vm_serial_port_enabled": {"instances"},
+	"vm_os_login_disabled": {"instances"},
+	"vm_shielded_disabled": {"instances"},
+	"vm_ip_forwarding_enabled": {"instances"},
+	"disk_not_encrypted_cmek": {"disks"},
+	"snapshot_not_encrypted": {"snapshots"},
+	"vm_project_wide_ssh_keys": {"instances"},
+	"vm_confidential_computing_disabled": {"instances"},
+}
+
+
+def runCmdRaw(cmdArgs, timeout=60):
+	try:
+		result = subprocess.run(cmdArgs, capture_output=True, text=True, timeout=timeout)
+	except subprocess.TimeoutExpired:
+		return None, f"Timeout after {timeout}s: {' '.join(cmdArgs)}"
+	except Exception as err:
+		return None, f"Command failed: {' '.join(cmdArgs)} | {err}"
+
+	if result.returncode != 0:
+		stderr = (result.stderr or "").strip()
+		return None, f"Exit {result.returncode}: {' '.join(cmdArgs)} | {stderr}"
+
+	return (result.stdout or "").strip(), None
+
+
+def runCmdJson(cmdArgs, expect="list", timeout=60, errors=None, label=""):
+	defaultValue = [] if expect == "list" else {}
+	output, err = runCmdRaw(cmdArgs, timeout=timeout)
+	if err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: {err}")
+		return defaultValue
+	if not output:
+		return defaultValue
+	try:
+		parsed = json.loads(output)
+	except json.JSONDecodeError as err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: invalid JSON ({err})")
+		return defaultValue
+
+	if expect == "list" and not isinstance(parsed, list):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected list JSON")
+		return defaultValue
+	if expect == "dict" and not isinstance(parsed, dict):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected dict JSON")
+		return defaultValue
+	return parsed
+
 
 # Print script banner
 def printBanner():
@@ -101,229 +162,280 @@ def printBanner():
 	print(f"Scan Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 	print("=" * 70)
 
+
 # Print all tests that will be executed
 def printTests():
 	print("\nTESTS TO BE EXECUTED:")
 	print("-" * 70)
 	for testKey, testInfo in TESTS.items():
 		print(f"  [{testInfo['id']}] {testInfo['name']}")
-		print(f"		 Severity: {testInfo['severity']} | CIS: {testInfo['cis_benchmark']}")
-		print(f"		 {testInfo['description']}")
+		print(f"\t\t Severity: {testInfo['severity']} | CIS: {testInfo['cis_benchmark']}")
+		print(f"\t\t {testInfo['description']}")
 		print()
 	print("-" * 70)
+
 
 # Get list of projects to scan
 def getProjects(specificProject=None):
 	if specificProject:
 		return [specificProject]
-	projectsOutput = runCmd("gcloud projects list --format='value(projectId)'")
+	projectsOutput, _ = runCmdRaw(["gcloud", "projects", "list", "--format=value(projectId)"])
 	if not projectsOutput:
 		return []
 	return projectsOutput.strip().split("\n")
 
+
+def getTestDependencies(selectedTests):
+	deps = set()
+	for testKey in selectedTests:
+		deps.update(TEST_DEPENDENCIES.get(testKey, set()))
+	return deps
+
+
+def collectComputeAssets(ctx, neededDeps, workers):
+	project = ctx["project"]
+	errors = ctx["errors"]
+	collectors = []
+
+	if "instances" in neededDeps:
+		collectors.append(("instances", ["gcloud", "compute", "instances", "list", f"--project={project}", "--format=json"], "compute.instances.list"))
+	if "disks" in neededDeps:
+		collectors.append(("disks", ["gcloud", "compute", "disks", "list", f"--project={project}", "--format=json"], "compute.disks.list"))
+	if "snapshots" in neededDeps:
+		collectors.append(("snapshots", ["gcloud", "compute", "snapshots", "list", f"--project={project}", "--format=json"], "compute.snapshots.list"))
+
+	def fetch(key, cmdArgs, label):
+		return key, runCmdJson(cmdArgs, expect="list", errors=errors, label=label)
+
+	with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+		futures = {executor.submit(fetch, key, cmdArgs, label): key for key, cmdArgs, label in collectors}
+		for future in tqdm(as_completed(futures), total=len(futures), desc="    Collecting compute data", unit="item", leave=False):
+			key, data = future.result()
+			ctx[key] = data
+
+
 # CE-001: Check for VMs with external/public IP addresses
-def testVmPublicIp(project, instances):
+def evaluateVmPublicIp(ctx):
 	findings = []
-	for instance in instances:
+	for instance in ctx["instances"]:
 		name = instance.get("name", "")
 		zone = instance.get("zone", "").split("/")[-1]
-		
 		for interface in instance.get("networkInterfaces", []):
-			accessConfigs = interface.get("accessConfigs", [])
-			for ac in accessConfigs:
-				if ac.get("natIP"):
+			for accessConfig in interface.get("accessConfigs", []):
+				natIp = accessConfig.get("natIP")
+				if natIp:
 					findings.append({
 						"resource": name,
 						"zone": zone,
-						"project": project,
-						"external_ip": ac.get("natIP"),
-						"issue": "VM has external IP address"
+						"project": ctx["project"],
+						"external_ip": natIp,
+						"issue": "VM has external IP address",
 					})
 	return findings
 
+
 # CE-002: Check for VMs using default compute service account
-def testVmDefaultServiceAccount(project, instances):
-	findings      = []
+def evaluateVmDefaultServiceAccount(ctx):
+	findings = []
 	defaultSuffix = "-compute@developer.gserviceaccount.com"
-	
-	for instance in instances:
+	for instance in ctx["instances"]:
 		name = instance.get("name", "")
 		zone = instance.get("zone", "").split("/")[-1]
-		
-		for sa in instance.get("serviceAccounts", []):
-			email = sa.get("email", "")
+		for serviceAccount in instance.get("serviceAccounts", []):
+			email = serviceAccount.get("email", "")
 			if defaultSuffix in email:
 				findings.append({
 					"resource": name,
 					"zone": zone,
-					"project": project,
+					"project": ctx["project"],
 					"service_account": email,
-					"issue": "VM using default compute service account"
+					"issue": "VM using default compute service account",
 				})
 	return findings
 
+
 # CE-003: Check for VMs with serial port access enabled
-def testVmSerialPortEnabled(project, instances):
+def evaluateVmSerialPortEnabled(ctx):
 	findings = []
-	for instance in instances:
+	for instance in ctx["instances"]:
 		name = instance.get("name", "")
 		zone = instance.get("zone", "").split("/")[-1]
-		
 		metadata = instance.get("metadata", {}).get("items", [])
 		for item in metadata:
 			if item.get("key") == "serial-port-enable" and item.get("value", "").lower() == "true":
 				findings.append({
 					"resource": name,
 					"zone": zone,
-					"project": project,
-					"issue": "Serial port access is enabled"
+					"project": ctx["project"],
+					"issue": "Serial port access is enabled",
 				})
 	return findings
 
+
 # CE-004: Check for VMs without OS Login enabled
-def testVmOsLoginDisabled(project, instances):
+def evaluateVmOsLoginDisabled(ctx):
 	findings = []
-	for instance in instances:
+	for instance in ctx["instances"]:
 		name = instance.get("name", "")
 		zone = instance.get("zone", "").split("/")[-1]
-		
 		osLoginEnabled = False
-		metadata       = instance.get("metadata", {}).get("items", [])
-		for item in metadata:
+		for item in instance.get("metadata", {}).get("items", []):
 			if item.get("key") == "enable-oslogin" and item.get("value", "").lower() == "true":
 				osLoginEnabled = True
 				break
-		
 		if not osLoginEnabled:
 			findings.append({
 				"resource": name,
 				"zone": zone,
-				"project": project,
-				"issue": "OS Login is not enabled"
+				"project": ctx["project"],
+				"issue": "OS Login is not enabled",
 			})
 	return findings
 
+
 # CE-005: Check for VMs without Shielded VM features enabled
-def testVmShieldedDisabled(project, instances):
+def evaluateVmShieldedDisabled(ctx):
 	findings = []
-	for instance in instances:
+	for instance in ctx["instances"]:
 		name = instance.get("name", "")
 		zone = instance.get("zone", "").split("/")[-1]
-		
-		shieldedConfig       = instance.get("shieldedInstanceConfig", {})
-		vtpm                 = shieldedConfig.get("enableVtpm", False)
-		integrityMonitoring  = shieldedConfig.get("enableIntegrityMonitoring", False)
-		secureBoot           = shieldedConfig.get("enableSecureBoot", False)
-		
+		shieldedConfig = instance.get("shieldedInstanceConfig", {})
 		issues = []
-		if not vtpm:
+		if not shieldedConfig.get("enableVtpm", False):
 			issues.append("vTPM disabled")
-		if not integrityMonitoring:
+		if not shieldedConfig.get("enableIntegrityMonitoring", False):
 			issues.append("Integrity Monitoring disabled")
-		if not secureBoot:
+		if not shieldedConfig.get("enableSecureBoot", False):
 			issues.append("Secure Boot disabled")
-		
 		if issues:
 			findings.append({
 				"resource": name,
 				"zone": zone,
-				"project": project,
-				"issue": ", ".join(issues)
+				"project": ctx["project"],
+				"issue": ", ".join(issues),
 			})
 	return findings
+
 
 # CE-006: Check for VMs with IP forwarding enabled
-def testVmIpForwardingEnabled(project, instances):
+def evaluateVmIpForwardingEnabled(ctx):
 	findings = []
-	for instance in instances:
-		name = instance.get("name", "")
-		zone = instance.get("zone", "").split("/")[-1]
-		
+	for instance in ctx["instances"]:
 		if instance.get("canIpForward", False):
 			findings.append({
-				"resource": name,
-				"zone": zone,
-				"project": project,
-				"issue": "IP forwarding is enabled"
+				"resource": instance.get("name", ""),
+				"zone": instance.get("zone", "").split("/")[-1],
+				"project": ctx["project"],
+				"issue": "IP forwarding is enabled",
 			})
 	return findings
 
+
 # CE-007: Check for disks not encrypted with CMEK
-def testDiskNotEncryptedCmek(project, disks):
+def evaluateDiskNotEncryptedCmek(ctx):
 	findings = []
-	for disk in disks:
+	for disk in ctx["disks"]:
 		name = disk.get("name", "")
 		zone = disk.get("zone", "").split("/")[-1] if disk.get("zone") else "regional"
-		
 		encryption = disk.get("diskEncryptionKey", {})
 		if not encryption.get("kmsKeyName"):
 			findings.append({
 				"resource": name,
 				"zone": zone,
-				"project": project,
-				"issue": "Disk not encrypted with CMEK (using Google-managed keys)"
+				"project": ctx["project"],
+				"issue": "Disk not encrypted with CMEK (using Google-managed keys)",
 			})
 	return findings
 
+
 # CE-008: Check for snapshots without CMEK encryption
-def testSnapshotNotEncrypted(project, snapshots):
+def evaluateSnapshotNotEncrypted(ctx):
 	findings = []
-	for snapshot in snapshots:
-		name = snapshot.get("name", "")
-		
+	for snapshot in ctx["snapshots"]:
 		encryption = snapshot.get("snapshotEncryptionKey", {})
 		if not encryption.get("kmsKeyName"):
 			findings.append({
-				"resource": name,
-				"project": project,
-				"issue": "Snapshot not encrypted with CMEK"
+				"resource": snapshot.get("name", ""),
+				"project": ctx["project"],
+				"issue": "Snapshot not encrypted with CMEK",
 			})
 	return findings
 
+
 # CE-009: Check for VMs allowing project-wide SSH keys
-def testVmProjectWideSshKeys(project, instances):
+def evaluateVmProjectWideSshKeys(ctx):
 	findings = []
-	for instance in instances:
+	for instance in ctx["instances"]:
 		name = instance.get("name", "")
 		zone = instance.get("zone", "").split("/")[-1]
-		
 		blockProjectKeys = False
-		metadata         = instance.get("metadata", {}).get("items", [])
-		for item in metadata:
+		for item in instance.get("metadata", {}).get("items", []):
 			if item.get("key") == "block-project-ssh-keys" and item.get("value", "").lower() == "true":
 				blockProjectKeys = True
 				break
-		
 		if not blockProjectKeys:
 			findings.append({
 				"resource": name,
 				"zone": zone,
-				"project": project,
-				"issue": "Project-wide SSH keys are allowed"
+				"project": ctx["project"],
+				"issue": "Project-wide SSH keys are allowed",
 			})
 	return findings
 
+
 # CE-010: Check for VMs without Confidential Computing
-def testVmConfidentialComputingDisabled(project, instances):
+def evaluateVmConfidentialComputingDisabled(ctx):
 	findings = []
-	for instance in instances:
-		name = instance.get("name", "")
-		zone = instance.get("zone", "").split("/")[-1]
-		
+	for instance in ctx["instances"]:
 		confidentialConfig = instance.get("confidentialInstanceConfig", {})
 		if not confidentialConfig.get("enableConfidentialCompute", False):
 			findings.append({
-				"resource": name,
-				"zone": zone,
-				"project": project,
-				"issue": "Confidential Computing is not enabled"
+				"resource": instance.get("name", ""),
+				"zone": instance.get("zone", "").split("/")[-1],
+				"project": ctx["project"],
+				"issue": "Confidential Computing is not enabled",
 			})
 	return findings
+
+
+TEST_EVALUATORS = {
+	"vm_public_ip": evaluateVmPublicIp,
+	"vm_default_service_account": evaluateVmDefaultServiceAccount,
+	"vm_serial_port_enabled": evaluateVmSerialPortEnabled,
+	"vm_os_login_disabled": evaluateVmOsLoginDisabled,
+	"vm_shielded_disabled": evaluateVmShieldedDisabled,
+	"vm_ip_forwarding_enabled": evaluateVmIpForwardingEnabled,
+	"disk_not_encrypted_cmek": evaluateDiskNotEncryptedCmek,
+	"snapshot_not_encrypted": evaluateSnapshotNotEncrypted,
+	"vm_project_wide_ssh_keys": evaluateVmProjectWideSshKeys,
+	"vm_confidential_computing_disabled": evaluateVmConfidentialComputingDisabled,
+}
+
+
+def buildProjectContext(project, selectedTests, args):
+	ctx = {
+		"project": project,
+		"instances": [],
+		"disks": [],
+		"snapshots": [],
+		"errors": [],
+		"profile": {},
+	}
+	deps = getTestDependencies(selectedTests)
+	start = time.time()
+	collectComputeAssets(ctx, deps, args.workers)
+	ctx["profile"]["assets_collection_s"] = time.time() - start
+	return ctx
+
+
+def runEvaluator(testKey, ctx):
+	evaluator = TEST_EVALUATORS[testKey]
+	return evaluator(ctx)
+
 
 # Save all findings to a CSV file
 def saveFindingsToCsv(allResults, csvFile):
 	csvRows = []
-	
 	for testKey, findings in allResults["findings"].items():
 		testInfo = TESTS.get(testKey, {})
 		for finding in findings:
@@ -339,19 +451,16 @@ def saveFindingsToCsv(allResults, csvFile):
 				"issue": finding.get("issue", ""),
 				"risk_reason": testInfo.get("risk_reason", ""),
 			})
-	
 	if csvRows:
-		fieldnames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", 
-					  "project", "resource", "zone", "issue", "risk_reason"]
-		
-		with open(csvFile, 'w', newline='') as f:
-			writer = csv.DictWriter(f, fieldnames=fieldnames)
+		fieldnames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", "project", "resource", "zone", "issue", "risk_reason"]
+		with open(csvFile, "w", newline="") as fileObj:
+			writer = csv.DictWriter(fileObj, fieldnames=fieldnames)
 			writer.writeheader()
 			writer.writerows(csvRows)
-		
 		print(f"\n[+] Results saved to: {csvFile}")
 		return len(csvRows)
 	return 0
+
 
 def main():
 	parser = argparse.ArgumentParser(
@@ -370,15 +479,23 @@ Examples:
 	parser.add_argument("--list-tests", action="store_true", help="List all available tests")
 	parser.add_argument("--output", choices=["text", "json"], default="text", help="Output format")
 	parser.add_argument("--csv", help="Save results to CSV file (e.g., results.csv)")
+	parser.add_argument("--workers", type=int, default=4, help="Max concurrent gcloud collectors (default: 4)")
+	parser.add_argument("--profile", action="store_true", help="Print phase timing breakdown")
 	args = parser.parse_args()
 
 	if args.list_tests:
 		printTests()
 		return
+	if args.workers < 1:
+		print("ERROR: --workers must be >= 1")
+		return
+	if args.test and args.test not in TESTS:
+		print(f"ERROR: Unknown test: {args.test}")
+		return
 
 	printBanner()
 	printTests()
-	
+
 	projects = getProjects(args.project)
 	if not projects:
 		print("ERROR: No projects found.")
@@ -389,73 +506,62 @@ Examples:
 	allResults = {
 		"scan_time": datetime.now().isoformat(),
 		"projects_scanned": len(projects),
-		"findings": {}
+		"findings": {},
 	}
+	selectedTests = [key for key in TESTS if not args.test or args.test == key]
 
 	for project in projects:
-		print(f"\n{'='*70}")
-		print(f"PROJECT: {project}")
-		print(f"{'='*70}")
+		print(f"\n{'=' * 70}")
+		print(f"PROJECT: {project} | Compute Engine Security")
+		print(f"{'=' * 70}")
 
-		# Fetch instances
-		instancesJson = runCmd(f"gcloud compute instances list --project={project} --format=json 2>/dev/null")
-		instances     = json.loads(instancesJson) if instancesJson else []
-		print(f"  Found {len(instances)} VM instance(s)")
+		ctx = buildProjectContext(project, selectedTests, args)
+		print(f"  Found {len(ctx['instances'])} VM instance(s)")
+		print(f"  Found {len(ctx['disks'])} disk(s)")
+		print(f"  Found {len(ctx['snapshots'])} snapshot(s)")
 
-		# Fetch disks
-		disksJson = runCmd(f"gcloud compute disks list --project={project} --format=json 2>/dev/null")
-		disks     = json.loads(disksJson) if disksJson else []
-		print(f"  Found {len(disks)} disk(s)")
-
-		# Fetch snapshots
-		snapshotsJson = runCmd(f"gcloud compute snapshots list --project={project} --format=json 2>/dev/null")
-		snapshots     = json.loads(snapshotsJson) if snapshotsJson else []
-		print(f"  Found {len(snapshots)} snapshot(s)")
-
-		# Run tests
-		testFunctions = {
-			"vm_public_ip": (testVmPublicIp, [project, instances]),
-			"vm_default_service_account": (testVmDefaultServiceAccount, [project, instances]),
-			"vm_serial_port_enabled": (testVmSerialPortEnabled, [project, instances]),
-			"vm_os_login_disabled": (testVmOsLoginDisabled, [project, instances]),
-			"vm_shielded_disabled": (testVmShieldedDisabled, [project, instances]),
-			"vm_ip_forwarding_enabled": (testVmIpForwardingEnabled, [project, instances]),
-			"disk_not_encrypted_cmek": (testDiskNotEncryptedCmek, [project, disks]),
-			"snapshot_not_encrypted": (testSnapshotNotEncrypted, [project, snapshots]),
-			"vm_project_wide_ssh_keys": (testVmProjectWideSshKeys, [project, instances]),
-			"vm_confidential_computing_disabled": (testVmConfidentialComputingDisabled, [project, instances]),
-		}
-
-		for testKey, (testFunc, testArgs) in testFunctions.items():
-			if args.test and args.test != testKey:
-				continue
-				
+		for testKey in selectedTests:
 			testInfo = TESTS[testKey]
-			print(f"\n	[{testInfo['id']}] Running: {testInfo['name']}...")
-			
-			findings = testFunc(*testArgs)
-			
+			print(f"\n\t[{testInfo['id']}] Running: {testInfo['name']}...")
+			start = time.time()
+			findings = runEvaluator(testKey, ctx)
+			elapsed = time.time() - start
+
 			if findings:
-				print(f"	  FAIL: {len(findings)} finding(s)")
-				for f in findings:
-					print(f"		- {f.get('resource', 'N/A')}: {f.get('issue', '')}")
+				print(f"\t  FAIL: {len(findings)} finding(s)")
+				for finding in findings:
+					print(f"\t\t- {finding.get('resource', 'N/A')}: {finding.get('issue', '')}")
 			else:
-				print(f"	  PASS: No issues found")
-			
+				print(f"\t  PASS: No issues found")
+
+			if args.profile:
+				print(f"\t  eval_time={elapsed:.2f}s")
+
 			if testKey not in allResults["findings"]:
 				allResults["findings"][testKey] = []
 			allResults["findings"][testKey].extend(findings)
 
-	# Final Summary
+		if args.profile:
+			print("\n  Collection Profile:")
+			for phase, duration in ctx["profile"].items():
+				print(f"    - {phase}: {duration:.2f}s")
+
+		if ctx["errors"] and args.profile:
+			print("\n  Collector Warnings:")
+			for err in ctx["errors"][:10]:
+				print(f"    - {err}")
+			if len(ctx["errors"]) > 10:
+				print(f"    - ... {len(ctx['errors']) - 10} more")
+
 	print("\n" + "=" * 70)
 	print("SCAN SUMMARY")
 	print("=" * 70)
-	
-	totalFindings = sum(len(f) for f in allResults["findings"].values())
+
+	totalFindings = sum(len(items) for items in allResults["findings"].values())
 	print(f"\nTotal Findings: {totalFindings}")
 	print(f"Projects Scanned: {allResults['projects_scanned']}")
 	print()
-	
+
 	for testKey, findings in allResults["findings"].items():
 		if findings:
 			testInfo = TESTS[testKey]
@@ -466,6 +572,7 @@ Examples:
 
 	if args.output == "json":
 		print("\n" + json.dumps(allResults, indent=2))
+
 
 if __name__ == "__main__":
 	main()

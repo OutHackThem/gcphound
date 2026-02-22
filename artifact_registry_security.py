@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 
-import json
 import argparse
-import subprocess
 import csv
+import json
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+
 # Optional progress bar - falls back to no-op if tqdm not installed
 try:
 	from tqdm import tqdm
@@ -128,10 +131,65 @@ TESTS = {
 	}
 }
 
-# Execute a shell command and return output
-def runCmd(cmd):
-	result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-	return result.stdout.strip() if result.returncode == 0 else None
+TEST_DEPENDENCIES = {
+	"repo_public_access": {"repos", "repo_iam"},
+	"repo_vuln_scanning": {"repos", "services"},
+	"repo_cmek_disabled": {"repos"},
+	"repo_immutable_tags": {"repos"},
+	"repo_cleanup_policies": {"repos"},
+	"repo_labels_missing": {"repos"},
+	"repo_broad_writer_access": {"repos", "repo_iam"},
+	"repo_virtual_config": {"repos"},
+	"repo_remote_public_upstream": {"repos"},
+	"repo_sa_admin_access": {"repos", "repo_iam"},
+	"repo_cross_project_access": {"repos", "repo_iam"},
+	"repo_images_with_vulnerabilities": {"repos", "images", "vulns"},
+	"repo_audit_logging_disabled": {"repos", "project_policy"},
+	"repo_vpc_sc_not_configured": {"repos", "vpc"},
+}
+
+
+def runCmdRaw(cmdArgs, timeout=60):
+	try:
+		result = subprocess.run(cmdArgs, capture_output=True, text=True, timeout=timeout)
+	except subprocess.TimeoutExpired:
+		return None, f"Timeout after {timeout}s: {' '.join(cmdArgs)}"
+	except Exception as err:
+		return None, f"Command failed: {' '.join(cmdArgs)} | {err}"
+
+	if result.returncode != 0:
+		stderr = (result.stderr or "").strip()
+		return None, f"Exit {result.returncode}: {' '.join(cmdArgs)} | {stderr}"
+
+	return (result.stdout or "").strip(), None
+
+
+def runCmdJson(cmdArgs, expect="list", timeout=60, errors=None, label=""):
+	defaultValue = [] if expect == "list" else {}
+	output, err = runCmdRaw(cmdArgs, timeout=timeout)
+	if err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: {err}")
+		return defaultValue
+	if not output:
+		return defaultValue
+	try:
+		parsed = json.loads(output)
+	except json.JSONDecodeError as err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: invalid JSON ({err})")
+		return defaultValue
+
+	if expect == "list" and not isinstance(parsed, list):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected list JSON")
+		return defaultValue
+	if expect == "dict" and not isinstance(parsed, dict):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected dict JSON")
+		return defaultValue
+	return parsed
+
 
 # Print script banner
 def printBanner():
@@ -140,404 +198,501 @@ def printBanner():
 	print(f"Scan Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 	print("=" * 70)
 
+
 # Print all tests that will be executed
 def printTests():
 	print("\nTESTS TO BE EXECUTED:")
 	print("-" * 70)
 	for testKey, testInfo in TESTS.items():
 		print(f"  [{testInfo['id']}] {testInfo['name']}")
-		print(f"		 Severity: {testInfo['severity']} | CIS: {testInfo['cis_benchmark']}")
-		print(f"		 {testInfo['description']}")
+		print(f"\t\t Severity: {testInfo['severity']} | CIS: {testInfo['cis_benchmark']}")
+		print(f"\t\t {testInfo['description']}")
 		print()
 	print("-" * 70)
+
 
 # Get list of projects to scan
 def getProjects(specificProject=None):
 	if specificProject:
 		return [specificProject]
-	projectsOutput = runCmd("gcloud projects list --format='value(projectId)'")
+	projectsOutput, _ = runCmdRaw(["gcloud", "projects", "list", "--format=value(projectId)"])
 	if not projectsOutput:
 		return []
 	return projectsOutput.strip().split("\n")
 
-# AR-001: Check for repositories allowing allUsers or allAuthenticatedUsers
-def testRepoPublicAccess(project, repositories):
-	findings = []
-	
-	for repo in repositories:
-		repoName = repo.get("name", "").split("/")[-1]
-		location = repo.get("name", "").split("/")[3]
-		
-		policyJson = runCmd(
-			f"gcloud artifacts repositories get-iam-policy {repoName} "
-			f"--location={location} --project={project} --format=json 2>/dev/null"
+
+def parseRepo(project, repo):
+	fullName = repo.get("name", "")
+	parts = fullName.split("/")
+	repoName = parts[-1] if parts else ""
+	location = parts[3] if len(parts) > 3 else ""
+	repoFqn = f"projects/{project}/locations/{location}/repositories/{repoName}"
+	return {
+		"project": project,
+		"repo": repo,
+		"repo_name": repoName,
+		"location": location,
+		"repo_fqn": repoFqn,
+		"format": repo.get("format", ""),
+		"mode": repo.get("mode", ""),
+	}
+
+
+def getTestDependencies(selectedTests):
+	deps = {"repos"}
+	for testKey in selectedTests:
+		deps.update(TEST_DEPENDENCIES.get(testKey, set()))
+	return deps
+
+
+def collectCoreProjectData(ctx, neededDeps):
+	errors = ctx["errors"]
+	project = ctx["project"]
+
+	ctx["repositories"] = runCmdJson(
+		["gcloud", "artifacts", "repositories", "list", f"--project={project}", "--format=json"],
+		expect="list",
+		errors=errors,
+		label="artifacts.repositories.list",
+	)
+	ctx["repo_meta"] = [parseRepo(project, repo) for repo in ctx["repositories"]]
+
+	if "services" in neededDeps:
+		ctx["services"] = runCmdJson(
+			["gcloud", "services", "list", f"--project={project}", "--format=json"],
+			expect="list",
+			errors=errors,
+			label="services.list",
 		)
-		if policyJson:
-			policy = json.loads(policyJson)
-			for binding in policy.get("bindings", []):
-				role = binding.get("role", "")
-				for member in binding.get("members", []):
-					if member in ["allUsers", "allAuthenticatedUsers"]:
-						findings.append({
-							"resource": repoName,
-							"location": location,
-							"project": project,
-							"member": member,
-							"role": role,
-							"issue": f"Repository allows {member} with role {role}"
-						})
+
+	if "project_policy" in neededDeps:
+		ctx["project_policy"] = runCmdJson(
+			["gcloud", "projects", "get-iam-policy", project, "--format=json"],
+			expect="dict",
+			errors=errors,
+			label="projects.get-iam-policy",
+		)
+
+	if "vpc" in neededDeps:
+		ctx["vpc_policies"] = runCmdJson(
+			["gcloud", "access-context-manager", "policies", "list", "--format=json"],
+			expect="list",
+			errors=errors,
+			label="acm.policies.list",
+		)
+
+		for policy in ctx["vpc_policies"]:
+			policyName = policy.get("name", "").split("/")[-1]
+			if not policyName:
+				continue
+			ctx["vpc_perimeters_by_policy"][policyName] = runCmdJson(
+				[
+					"gcloud",
+					"access-context-manager",
+					"perimeters",
+					"list",
+					f"--policy={policyName}",
+					"--format=json",
+				],
+				expect="list",
+				errors=errors,
+				label=f"acm.perimeters.list.{policyName}",
+			)
+
+
+def collectRepoIam(ctx, workers):
+	project = ctx["project"]
+	errors = ctx["errors"]
+	repoMeta = ctx["repo_meta"]
+
+	def fetch(meta):
+		if not meta["repo_name"] or not meta["location"]:
+			return meta["repo_fqn"], {}
+		policy = runCmdJson(
+			[
+				"gcloud",
+				"artifacts",
+				"repositories",
+				"get-iam-policy",
+				meta["repo_name"],
+				f"--location={meta['location']}",
+				f"--project={project}",
+				"--format=json",
+			],
+			expect="dict",
+			errors=errors,
+			label=f"repo.get-iam-policy.{meta['repo_name']}",
+		)
+		return meta["repo_fqn"], policy
+
+	with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+		futureToRepo = {executor.submit(fetch, meta): meta for meta in repoMeta}
+		for future in tqdm(as_completed(futureToRepo), total=len(futureToRepo), desc="    Collecting repo IAM", unit="repo", leave=False):
+			repoFqn, policy = future.result()
+			ctx["repo_iam"][repoFqn] = policy
+
+
+def collectImages(ctx, workers, maxImagesPerRepo):
+	project = ctx["project"]
+	errors = ctx["errors"]
+	dockerRepos = [meta for meta in ctx["repo_meta"] if meta["format"] == "DOCKER"]
+
+	def fetch(meta):
+		if not meta["repo_name"] or not meta["location"]:
+			return meta["repo_fqn"], []
+		images = runCmdJson(
+			[
+				"gcloud",
+				"artifacts",
+				"docker",
+				"images",
+				"list",
+				f"{meta['location']}-docker.pkg.dev/{project}/{meta['repo_name']}",
+				"--format=json",
+				"--include-tags",
+			],
+			expect="list",
+			errors=errors,
+			label=f"docker.images.list.{meta['repo_name']}",
+		)
+		return meta["repo_fqn"], images[:maxImagesPerRepo]
+
+	with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+		futureToRepo = {executor.submit(fetch, meta): meta for meta in dockerRepos}
+		for future in tqdm(as_completed(futureToRepo), total=len(futureToRepo), desc="    Collecting images", unit="repo", leave=False):
+			repoFqn, images = future.result()
+			ctx["images_by_repo"][repoFqn] = images
+
+
+def collectVulns(ctx, workers):
+	errors = ctx["errors"]
+	imageUris = []
+	for images in ctx["images_by_repo"].values():
+		for image in images:
+			imageUri = image.get("package", "")
+			if imageUri:
+				imageUris.append(imageUri)
+	imageUris = sorted(set(imageUris))
+
+	def fetch(imageUri):
+		vulns = runCmdJson(
+			[
+				"gcloud",
+				"artifacts",
+				"vulnerabilities",
+				"list",
+				f"--occurrence-filter=resource_uri=\"{imageUri}\"",
+				"--format=json",
+			],
+			expect="list",
+			errors=errors,
+			label="artifacts.vulnerabilities.list",
+		)
+		return imageUri, vulns
+
+	with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+		futures = {executor.submit(fetch, uri): uri for uri in imageUris}
+		for future in tqdm(as_completed(futures), total=len(futures), desc="    Collecting vulnerabilities", unit="image", leave=False):
+			imageUri, vulns = future.result()
+			ctx["vulns_by_image_uri"][imageUri] = vulns
+
+
+# AR-001
+def evaluateRepoPublicAccess(ctx):
+	findings = []
+	for meta in ctx["repo_meta"]:
+		policy = ctx["repo_iam"].get(meta["repo_fqn"], {})
+		for binding in policy.get("bindings", []):
+			role = binding.get("role", "")
+			for member in binding.get("members", []):
+				if member in ["allUsers", "allAuthenticatedUsers"]:
+					findings.append({
+						"resource": meta["repo_name"],
+						"location": meta["location"],
+						"project": ctx["project"],
+						"member": member,
+						"role": role,
+						"issue": f"Repository allows {member} with role {role}",
+					})
 	return findings
 
-# AR-002: Check if Container Scanning is enabled for Docker repositories
-def testRepoVulnScanning(project, repositories):
+
+# AR-002
+def evaluateRepoVulnScanning(ctx):
 	findings = []
-	
-	for repo in repositories:
-		repoName   = repo.get("name", "").split("/")[-1]
-		repoFormat = repo.get("format", "")
-		
-		if repoFormat == "DOCKER":
-			servicesJson = runCmd(
-				f"gcloud services list --project={project} --format=json 2>/dev/null"
-			)
-			services = json.loads(servicesJson) if servicesJson else []
-			
-			scanningEnabled = any(
-				"containerscanning.googleapis.com" in s.get("config", {}).get("name", "")
-				for s in services
-			)
-			
-			if not scanningEnabled:
-				findings.append({
-					"resource": repoName,
-					"project": project,
-					"format": repoFormat,
-					"issue": "Container Scanning API not enabled for Docker repository"
-				})
+	dockerRepos = [meta for meta in ctx["repo_meta"] if meta["format"] == "DOCKER"]
+	if not dockerRepos:
+		return findings
+
+	scanningEnabled = any(
+		"containerscanning.googleapis.com" in s.get("config", {}).get("name", "")
+		for s in ctx["services"]
+	)
+	if scanningEnabled:
+		return findings
+
+	for meta in dockerRepos:
+		findings.append({
+			"resource": meta["repo_name"],
+			"project": ctx["project"],
+			"format": meta["format"],
+			"issue": "Container Scanning API not enabled for Docker repository",
+		})
 	return findings
 
-# AR-003: Check for repositories without CMEK encryption
-def testRepoCmekDisabled(project, repositories):
+
+# AR-003
+def evaluateRepoCmekDisabled(ctx):
 	findings = []
-	
-	for repo in repositories:
-		repoName = repo.get("name", "").split("/")[-1]
-		kmsKey   = repo.get("kmsKeyName", "")
-		
+	for meta in ctx["repo_meta"]:
+		kmsKey = meta["repo"].get("kmsKeyName", "")
 		if not kmsKey:
 			findings.append({
-				"resource": repoName,
-				"project": project,
-				"issue": "Repository does not use CMEK encryption"
+				"resource": meta["repo_name"],
+				"project": ctx["project"],
+				"issue": "Repository does not use CMEK encryption",
 			})
 	return findings
 
-# AR-004: Check if repositories enforce immutable tags
-def testRepoImmutableTags(project, repositories):
+
+# AR-004
+def evaluateRepoImmutableTags(ctx):
 	findings = []
-	
-	for repo in repositories:
-		repoName   = repo.get("name", "").split("/")[-1]
-		repoFormat = repo.get("format", "")
-		
-		if repoFormat == "DOCKER":
+	for meta in ctx["repo_meta"]:
+		if meta["format"] == "DOCKER":
 			findings.append({
-				"resource": repoName,
-				"project": project,
-				"format": repoFormat,
-				"issue": "Docker repository - verify immutable tag policies are in place"
+				"resource": meta["repo_name"],
+				"project": ctx["project"],
+				"format": meta["format"],
+				"issue": "Docker repository - verify immutable tag policies are in place",
 			})
 	return findings
 
-# AR-005: Check for repositories without cleanup policies
-def testRepoCleanupPolicies(project, repositories):
+
+# AR-005
+def evaluateRepoCleanupPolicies(ctx):
 	findings = []
-	
-	for repo in repositories:
-		repoName        = repo.get("name", "").split("/")[-1]
-		location        = repo.get("name", "").split("/")[3]
-		cleanupPolicies = repo.get("cleanupPolicies", {})
-		
+	for meta in ctx["repo_meta"]:
+		cleanupPolicies = meta["repo"].get("cleanupPolicies", {})
 		if not cleanupPolicies:
 			findings.append({
-				"resource": repoName,
-				"location": location,
-				"project": project,
-				"issue": "Repository has no cleanup policies configured"
+				"resource": meta["repo_name"],
+				"location": meta["location"],
+				"project": ctx["project"],
+				"issue": "Repository has no cleanup policies configured",
 			})
 	return findings
 
-# AR-006: Check for repositories without labels for governance
-def testRepoLabelsMissing(project, repositories):
+
+# AR-006
+def evaluateRepoLabelsMissing(ctx):
 	findings = []
-	
-	for repo in repositories:
-		repoName = repo.get("name", "").split("/")[-1]
-		labels   = repo.get("labels", {})
-		
+	for meta in ctx["repo_meta"]:
+		labels = meta["repo"].get("labels", {})
 		if not labels:
 			findings.append({
-				"resource": repoName,
-				"project": project,
-				"issue": "Repository has no labels configured"
+				"resource": meta["repo_name"],
+				"project": ctx["project"],
+				"issue": "Repository has no labels configured",
 			})
 	return findings
 
-# AR-007: Check for repositories with overly broad writer permissions
-def testRepoBroadWriterAccess(project, repositories):
-	findings 	= []
-	writerRoles = [
+
+# AR-007
+def evaluateRepoBroadWriterAccess(ctx):
+	findings = []
+	writerRoles = {
 		"roles/artifactregistry.writer",
 		"roles/artifactregistry.admin",
-		"roles/artifactregistry.repoAdmin"
-	]
-	
-	for repo in repositories:
-		repoName = repo.get("name", "").split("/")[-1]
-		location = repo.get("name", "").split("/")[3]
-		
-		policyJson = runCmd(
-			f"gcloud artifacts repositories get-iam-policy {repoName} "
-			f"--location={location} --project={project} --format=json 2>/dev/null"
-		)
-		if policyJson:
-			policy = json.loads(policyJson)
-			for binding in policy.get("bindings", []):
-				role    = binding.get("role", "")
-				members = binding.get("members", [])
-				
-				if role in writerRoles:
-					for member in members:
-						if member.startswith("domain:"):
-							findings.append({
-								"resource": repoName,
-								"location": location,
-								"project": project,
-								"role": role,
-								"member": member,
-								"issue": f"Repository has domain-wide {role} access"
-							})
-	return findings
-
-# AR-008: Check virtual repository upstream configurations
-def testRepoVirtualConfig(project, repositories):
-	findings = []
-	
-	for repo in repositories:
-		repoName = repo.get("name", "").split("/")[-1]
-		mode     = repo.get("mode", "")
-		
-		if mode == "VIRTUAL_REPOSITORY":
-			virtualConfig    = repo.get("virtualRepositoryConfig", {})
-			upstreamPolicies = virtualConfig.get("upstreamPolicies", [])
-			
-			if not upstreamPolicies:
-				findings.append({
-					"resource": repoName,
-					"project": project,
-					"mode": mode,
-					"issue": "Virtual repository has no upstream policies configured"
-				})
-			else:
-				for policy in upstreamPolicies:
-					upstream = policy.get("repository", "")
-					if "external" in upstream.lower():
+		"roles/artifactregistry.repoAdmin",
+	}
+	for meta in ctx["repo_meta"]:
+		policy = ctx["repo_iam"].get(meta["repo_fqn"], {})
+		for binding in policy.get("bindings", []):
+			role = binding.get("role", "")
+			if role in writerRoles:
+				for member in binding.get("members", []):
+					if member.startswith("domain:"):
 						findings.append({
-							"resource": repoName,
-							"project": project,
-							"upstream": upstream,
-							"issue": "Virtual repository has external upstream configured"
+							"resource": meta["repo_name"],
+							"location": meta["location"],
+							"project": ctx["project"],
+							"role": role,
+							"member": member,
+							"issue": f"Repository has domain-wide {role} access",
 						})
 	return findings
 
-# AR-009: Check for remote repositories pulling from public registries
-def testRepoRemotePublicUpstream(project, repositories):
-	findings 		 = []
+
+# AR-008
+def evaluateRepoVirtualConfig(ctx):
+	findings = []
+	for meta in ctx["repo_meta"]:
+		if meta["mode"] != "VIRTUAL_REPOSITORY":
+			continue
+		virtualConfig = meta["repo"].get("virtualRepositoryConfig", {})
+		upstreamPolicies = virtualConfig.get("upstreamPolicies", [])
+		if not upstreamPolicies:
+			findings.append({
+				"resource": meta["repo_name"],
+				"project": ctx["project"],
+				"mode": meta["mode"],
+				"issue": "Virtual repository has no upstream policies configured",
+			})
+			continue
+		for policy in upstreamPolicies:
+			upstream = policy.get("repository", "")
+			if "external" in upstream.lower():
+				findings.append({
+					"resource": meta["repo_name"],
+					"project": ctx["project"],
+					"upstream": upstream,
+					"issue": "Virtual repository has external upstream configured",
+				})
+	return findings
+
+
+# AR-009
+def evaluateRepoRemotePublicUpstream(ctx):
+	findings = []
 	publicRegistries = [
 		"docker.io", "dockerhub", "registry.hub.docker.com",
 		"gcr.io", "ghcr.io", "quay.io", "mcr.microsoft.com",
-		"public.ecr.aws", "registry.k8s.io"
+		"public.ecr.aws", "registry.k8s.io",
 	]
-	
-	for repo in repositories:
-		repoName = repo.get("name", "").split("/")[-1]
-		mode     = repo.get("mode", "")
-		
-		if mode == "REMOTE_REPOSITORY":
-			remoteConfig = repo.get("remoteRepositoryConfig", {})
-			
-			dockerRepo = remoteConfig.get("dockerRepository", {})
-			if dockerRepo:
-				publicRepo = dockerRepo.get("publicRepository", "")
-				if publicRepo:
+	for meta in ctx["repo_meta"]:
+		if meta["mode"] != "REMOTE_REPOSITORY":
+			continue
+		remoteConfig = meta["repo"].get("remoteRepositoryConfig", {})
+		dockerRepo = remoteConfig.get("dockerRepository", {})
+		if dockerRepo:
+			publicRepo = dockerRepo.get("publicRepository", "")
+			if publicRepo:
+				findings.append({
+					"resource": meta["repo_name"],
+					"project": ctx["project"],
+					"upstream": publicRepo,
+					"issue": f"Remote repository proxies public registry: {publicRepo}",
+				})
+		upstreamUri = remoteConfig.get("upstreamUri", "")
+		if upstreamUri:
+			for registry in publicRegistries:
+				if registry in upstreamUri.lower():
 					findings.append({
-						"resource": repoName,
-						"project": project,
-						"upstream": publicRepo,
-						"issue": f"Remote repository proxies public registry: {publicRepo}"
+						"resource": meta["repo_name"],
+						"project": ctx["project"],
+						"upstream": upstreamUri,
+						"issue": f"Remote repository proxies public registry: {upstreamUri}",
 					})
-			
-			upstreamUri = remoteConfig.get("upstreamUri", "")
-			if upstreamUri:
-				for registry in publicRegistries:
-					if registry in upstreamUri.lower():
-						findings.append({
-							"resource": repoName,
-							"project": project,
-							"upstream": upstreamUri,
-							"issue": f"Remote repository proxies public registry: {upstreamUri}"
-						})
-						break
+					break
 	return findings
 
-# AR-010: Check for service accounts with admin/writer access to repositories
-def testRepoSaAdminAccess(project, repositories):
-	findings 		= []
-	sensitiveRoles 	= [
+
+# AR-010
+def evaluateRepoSaAdminAccess(ctx):
+	findings = []
+	sensitiveRoles = {
 		"roles/artifactregistry.admin",
 		"roles/artifactregistry.repoAdmin",
-		"roles/artifactregistry.writer"
-	]
-	
-	for repo in repositories:
-		repoName = repo.get("name", "").split("/")[-1]
-		location = repo.get("name", "").split("/")[3]
-		
-		policyJson = runCmd(
-			f"gcloud artifacts repositories get-iam-policy {repoName} "
-			f"--location={location} --project={project} --format=json 2>/dev/null"
-		)
-		if policyJson:
-			policy = json.loads(policyJson)
-			for binding in policy.get("bindings", []):
-				role = binding.get("role", "")
-				if role in sensitiveRoles:
-					for member in binding.get("members", []):
-						if member.startswith("serviceAccount:"):
-							saEmail = member.replace("serviceAccount:", "")
-							if ("-compute@developer.gserviceaccount.com" in saEmail or
-								"@appspot.gserviceaccount.com" in saEmail or
-								"@cloudservices.gserviceaccount.com" in saEmail):
-								findings.append({
-									"resource": repoName,
-									"location": location,
-									"project": project,
-									"service_account": saEmail,
-									"role": role,
-									"issue": f"Default/broad service account has {role} access"
-								})
+		"roles/artifactregistry.writer",
+	}
+	for meta in ctx["repo_meta"]:
+		policy = ctx["repo_iam"].get(meta["repo_fqn"], {})
+		for binding in policy.get("bindings", []):
+			role = binding.get("role", "")
+			if role not in sensitiveRoles:
+				continue
+			for member in binding.get("members", []):
+				if not member.startswith("serviceAccount:"):
+					continue
+				saEmail = member.replace("serviceAccount:", "")
+				if (
+					"-compute@developer.gserviceaccount.com" in saEmail
+					or "@appspot.gserviceaccount.com" in saEmail
+					or "@cloudservices.gserviceaccount.com" in saEmail
+				):
+					findings.append({
+						"resource": meta["repo_name"],
+						"location": meta["location"],
+						"project": ctx["project"],
+						"service_account": saEmail,
+						"role": role,
+						"issue": f"Default/broad service account has {role} access",
+					})
 	return findings
 
-# AR-011: Check for repositories accessible by external projects
-def testRepoCrossProjectAccess(project, repositories):
+
+# AR-011
+def evaluateRepoCrossProjectAccess(ctx):
 	findings = []
-	
-	for repo in repositories:
-		repoName = repo.get("name", "").split("/")[-1]
-		location = repo.get("name", "").split("/")[3]
-		
-		policyJson = runCmd(
-			f"gcloud artifacts repositories get-iam-policy {repoName} "
-			f"--location={location} --project={project} --format=json 2>/dev/null"
-		)
-		if policyJson:
-			policy = json.loads(policyJson)
-			for binding in policy.get("bindings", []):
-				role = binding.get("role", "")
-				for member in binding.get("members", []):
-					if member.startswith("serviceAccount:"):
-						saEmail = member.replace("serviceAccount:", "")
-						if "@" in saEmail:
-							saProject = saEmail.split("@")[1].split(".")[0]
-							if saProject != project and saProject not in ["cloudservices", "developer"]:
-								findings.append({
-									"resource": repoName,
-									"location": location,
-									"project": project,
-									"external_project": saProject,
-									"member": member,
-									"role": role,
-									"issue": f"Repository accessible by external project: {saProject}"
-								})
-					elif member.startswith("project"):
-						findings.append({
-							"resource": repoName,
-							"location": location,
-							"project": project,
-							"member": member,
-							"role": role,
-							"issue": f"Repository has cross-project binding: {member}"
-						})
+	for meta in ctx["repo_meta"]:
+		policy = ctx["repo_iam"].get(meta["repo_fqn"], {})
+		for binding in policy.get("bindings", []):
+			role = binding.get("role", "")
+			for member in binding.get("members", []):
+				if member.startswith("serviceAccount:"):
+					saEmail = member.replace("serviceAccount:", "")
+					if "@" in saEmail:
+						saProject = saEmail.split("@")[1].split(".")[0]
+						if saProject != ctx["project"] and saProject not in ["cloudservices", "developer"]:
+							findings.append({
+								"resource": meta["repo_name"],
+								"location": meta["location"],
+								"project": ctx["project"],
+								"external_project": saProject,
+								"member": member,
+								"role": role,
+								"issue": f"Repository accessible by external project: {saProject}",
+							})
+				elif member.startswith("project"):
+					findings.append({
+						"resource": meta["repo_name"],
+						"location": meta["location"],
+						"project": ctx["project"],
+						"member": member,
+						"role": role,
+						"issue": f"Repository has cross-project binding: {member}",
+					})
 	return findings
 
-# AR-012: Check for container images with critical or high severity CVEs
-def testRepoImagesWithVulnerabilities(project, repositories):
+
+# AR-012
+def evaluateRepoImagesWithVulnerabilities(ctx):
 	findings = []
-	
-	for repo in repositories:
-		repoName   = repo.get("name", "").split("/")[-1]
-		location   = repo.get("name", "").split("/")[3]
-		repoFormat = repo.get("format", "")
-		
-		if repoFormat != "DOCKER":
+	for meta in ctx["repo_meta"]:
+		if meta["format"] != "DOCKER":
 			continue
-		
-		imagesJson = runCmd(
-			f"gcloud artifacts docker images list {location}-docker.pkg.dev/{project}/{repoName} "
-			f"--format=json --include-tags 2>/dev/null"
-		)
-		if not imagesJson:
-			continue
-			
-		images = json.loads(imagesJson)
-		
-		for image in images[:10]:
+		for image in ctx["images_by_repo"].get(meta["repo_fqn"], []):
 			imageUri = image.get("package", "")
 			if not imageUri:
 				continue
-			
-			vulnJson = runCmd(
-				f"gcloud artifacts vulnerabilities list --occurrence-filter='resource_uri=\"{imageUri}\"' "
-				f"--format=json 2>/dev/null"
-			)
-			if vulnJson:
-				vulns         = json.loads(vulnJson)
-				criticalCount = 0
-				highCount     = 0
-				
-				for vuln in vulns:
-					severity = vuln.get("vulnerability", {}).get("effectiveSeverity", "")
-					if severity == "CRITICAL":
-						criticalCount += 1
-					elif severity == "HIGH":
-						highCount += 1
-				
-				if criticalCount > 0 or highCount > 0:
-					findings.append({
-						"resource": repoName,
-						"location": location,
-						"project": project,
-						"image": imageUri.split("/")[-1] if "/" in imageUri else imageUri,
-						"critical_cves": criticalCount,
-						"high_cves": highCount,
-						"issue": f"Image has {criticalCount} CRITICAL and {highCount} HIGH vulnerabilities"
-					})
+			vulns = ctx["vulns_by_image_uri"].get(imageUri, [])
+			criticalCount = 0
+			highCount = 0
+			for vuln in vulns:
+				severity = vuln.get("vulnerability", {}).get("effectiveSeverity", "")
+				if severity == "CRITICAL":
+					criticalCount += 1
+				elif severity == "HIGH":
+					highCount += 1
+			if criticalCount > 0 or highCount > 0:
+				findings.append({
+					"resource": meta["repo_name"],
+					"location": meta["location"],
+					"project": ctx["project"],
+					"image": imageUri.split("/")[-1] if "/" in imageUri else imageUri,
+					"critical_cves": criticalCount,
+					"high_cves": highCount,
+					"issue": f"Image has {criticalCount} CRITICAL and {highCount} HIGH vulnerabilities",
+				})
 	return findings
 
-# AR-013: Check if Data Access audit logs are enabled for Artifact Registry
-def testRepoAuditLoggingDisabled(project, repositories):
+
+# AR-013
+def evaluateRepoAuditLoggingDisabled(ctx):
 	findings = []
-	
-	policyJson = runCmd(
-		f"gcloud projects get-iam-policy {project} --format=json 2>/dev/null"
-	)
-	
-	if not policyJson:
-		return findings
-	
-	policy       = json.loads(policyJson)
+	policy = ctx["project_policy"]
 	auditConfigs = policy.get("auditConfigs", [])
-	
 	arAuditEnabled = False
 	for config in auditConfigs:
 		service = config.get("service", "")
@@ -546,80 +701,121 @@ def testRepoAuditLoggingDisabled(project, repositories):
 			if "DATA_READ" in logTypes or "DATA_WRITE" in logTypes:
 				arAuditEnabled = True
 				break
-	
 	if not arAuditEnabled:
 		findings.append({
 			"resource": "Project-level setting",
-			"project": project,
-			"issue": "Data Access audit logs not enabled for Artifact Registry"
+			"project": ctx["project"],
+			"issue": "Data Access audit logs not enabled for Artifact Registry",
 		})
-	
 	return findings
 
-# AR-014: Check if Artifact Registry is protected by VPC Service Controls
-def testRepoVpcScNotConfigured(project, repositories):
+
+# AR-014
+def evaluateRepoVpcScNotConfigured(ctx):
 	findings = []
-	
-	policiesJson = runCmd(
-		f"gcloud access-context-manager policies list --format=json 2>/dev/null"
-	)
-	
-	if not policiesJson:
-		if repositories:
-			findings.append({
-				"resource": "Project-level setting",
-				"project": project,
-				"issue": "No VPC Service Controls policy found - Artifact Registry not protected"
-			})
+	if not ctx["vpc_policies"]:
+		findings.append({
+			"resource": "Project-level setting",
+			"project": ctx["project"],
+			"issue": "No VPC Service Controls policy found - Artifact Registry not protected",
+		})
 		return findings
-	
-	policies = json.loads(policiesJson)
-	if not policies:
-		if repositories:
-			findings.append({
-				"resource": "Project-level setting",
-				"project": project,
-				"issue": "No VPC Service Controls policy found - Artifact Registry not protected"
-			})
-		return findings
-	
-	for policy in policies:
-		policyName = policy.get("name", "").split("/")[-1]
-		
-		perimetersJson = runCmd(
-			f"gcloud access-context-manager perimeters list "
-			f"--policy={policyName} --format=json 2>/dev/null"
-		)
-		
-		if perimetersJson:
-			perimeters          = json.loads(perimetersJson)
-			projectInPerimeter  = False
-			arProtected         = False
-			
-			for perimeter in perimeters:
-				resources          = perimeter.get("status", {}).get("resources", [])
-				restrictedServices = perimeter.get("status", {}).get("restrictedServices", [])
-				
-				if f"projects/{project}" in resources or project in str(resources):
-					projectInPerimeter = True
-					if "artifactregistry.googleapis.com" in restrictedServices:
-						arProtected = True
-						break
-			
-			if not projectInPerimeter:
-				findings.append({
-					"resource": "Project-level setting",
-					"project": project,
-					"issue": "Project not in any VPC Service Controls perimeter"
-				})
-			elif not arProtected:
-				findings.append({
-					"resource": "Project-level setting",
-					"project": project,
-					"issue": "Artifact Registry not in VPC-SC restricted services list"
-				})
-	
+
+	projectInPerimeter = False
+	arProtected = False
+	projectResource = f"projects/{ctx['project']}"
+
+	for perimeters in ctx["vpc_perimeters_by_policy"].values():
+		for perimeter in perimeters:
+			resources = perimeter.get("status", {}).get("resources", [])
+			restrictedServices = perimeter.get("status", {}).get("restrictedServices", [])
+			if projectResource in resources or ctx["project"] in str(resources):
+				projectInPerimeter = True
+				if "artifactregistry.googleapis.com" in restrictedServices:
+					arProtected = True
+					break
+		if arProtected:
+			break
+
+	if not projectInPerimeter:
+		findings.append({
+			"resource": "Project-level setting",
+			"project": ctx["project"],
+			"issue": "Project not in any VPC Service Controls perimeter",
+		})
+	elif not arProtected:
+		findings.append({
+			"resource": "Project-level setting",
+			"project": ctx["project"],
+			"issue": "Artifact Registry not in VPC-SC restricted services list",
+		})
 	return findings
+
+
+TEST_EVALUATORS = {
+	"repo_public_access": evaluateRepoPublicAccess,
+	"repo_vuln_scanning": evaluateRepoVulnScanning,
+	"repo_cmek_disabled": evaluateRepoCmekDisabled,
+	"repo_immutable_tags": evaluateRepoImmutableTags,
+	"repo_cleanup_policies": evaluateRepoCleanupPolicies,
+	"repo_labels_missing": evaluateRepoLabelsMissing,
+	"repo_broad_writer_access": evaluateRepoBroadWriterAccess,
+	"repo_virtual_config": evaluateRepoVirtualConfig,
+	"repo_remote_public_upstream": evaluateRepoRemotePublicUpstream,
+	"repo_sa_admin_access": evaluateRepoSaAdminAccess,
+	"repo_cross_project_access": evaluateRepoCrossProjectAccess,
+	"repo_images_with_vulnerabilities": evaluateRepoImagesWithVulnerabilities,
+	"repo_audit_logging_disabled": evaluateRepoAuditLoggingDisabled,
+	"repo_vpc_sc_not_configured": evaluateRepoVpcScNotConfigured,
+}
+
+
+def buildProjectContext(project, selectedTests, args):
+	ctx = {
+		"project": project,
+		"repositories": [],
+		"repo_meta": [],
+		"services": [],
+		"project_policy": {},
+		"vpc_policies": [],
+		"vpc_perimeters_by_policy": {},
+		"repo_iam": {},
+		"images_by_repo": {},
+		"vulns_by_image_uri": {},
+		"errors": [],
+		"profile": {},
+	}
+	deps = getTestDependencies(selectedTests)
+
+	start = time.time()
+	collectCoreProjectData(ctx, deps)
+	ctx["profile"]["core_collection_s"] = time.time() - start
+
+	if not ctx["repositories"]:
+		return ctx
+
+	if "repo_iam" in deps:
+		start = time.time()
+		collectRepoIam(ctx, args.workers)
+		ctx["profile"]["repo_iam_collection_s"] = time.time() - start
+
+	if "images" in deps or "vulns" in deps:
+		start = time.time()
+		collectImages(ctx, args.workers, args.max_images_per_repo)
+		ctx["profile"]["images_collection_s"] = time.time() - start
+
+	if "vulns" in deps:
+		start = time.time()
+		collectVulns(ctx, args.workers)
+		ctx["profile"]["vulns_collection_s"] = time.time() - start
+
+	return ctx
+
+
+def runEvaluator(testKey, ctx):
+	evaluator = TEST_EVALUATORS[testKey]
+	return evaluator(ctx)
+
 
 # Save all findings to a CSV file
 def saveFindingsToCsv(allResults, csvFile):
@@ -640,15 +836,16 @@ def saveFindingsToCsv(allResults, csvFile):
 				"risk_reason": testInfo.get("risk_reason", ""),
 			})
 	if csvRows:
-		fieldnames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", 
+		fieldnames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark",
 					  "project", "resource", "region", "issue", "risk_reason"]
-		with open(csvFile, 'w', newline='') as f:
+		with open(csvFile, "w", newline="") as f:
 			writer = csv.DictWriter(f, fieldnames=fieldnames)
 			writer.writeheader()
 			writer.writerows(csvRows)
 		print(f"\n[+] Results saved to: {csvFile}")
 	else:
 		print(f"\n[+] No findings to save")
+
 
 def main():
 	parser = argparse.ArgumentParser(
@@ -666,15 +863,25 @@ Examples:
 	parser.add_argument("--list-tests", action="store_true", help="List all available tests")
 	parser.add_argument("--output", choices=["text", "json"], default="text", help="Output format")
 	parser.add_argument("--csv", help="Save results to CSV file (e.g., results.csv)")
+	parser.add_argument("--workers", type=int, default=4, help="Max concurrent gcloud collectors (default: 4)")
+	parser.add_argument("--max-images-per-repo", type=int, default=10, help="Max images per repo for vuln checks (default: 10)")
+	parser.add_argument("--profile", action="store_true", help="Print phase timing breakdown")
 	args = parser.parse_args()
 
 	if args.list_tests:
 		printTests()
 		return
 
+	if args.workers < 1:
+		print("ERROR: --workers must be >= 1")
+		return
+	if args.max_images_per_repo < 1:
+		print("ERROR: --max-images-per-repo must be >= 1")
+		return
+
 	printBanner()
 	printTests()
-	
+
 	projects = getProjects(args.project)
 	if not projects:
 		print("ERROR: No projects found.")
@@ -685,73 +892,67 @@ Examples:
 	allResults = {
 		"scan_time": datetime.now().isoformat(),
 		"projects_scanned": len(projects),
-		"findings": {}
+		"findings": {},
 	}
 
+	selectedTests = [k for k in TESTS if not args.test or args.test == k]
+	if args.test and args.test not in TESTS:
+		print(f"ERROR: Unknown test: {args.test}")
+		return
+
 	for project in projects:
-		print(f"\n{'='*70}")
-		print(f"PROJECT: {project}")
-		print(f"{'='*70}")
+		print(f"\n{'=' * 70}")
+		print(f"PROJECT: {project} | Artifact Registry Security")
+		print(f"{'=' * 70}")
 
-		reposJson    = runCmd(
-			f"gcloud artifacts repositories list --project={project} --format=json 2>/dev/null"
-		)
-		repositories = json.loads(reposJson) if reposJson else []
-		print(f"  Found {len(repositories)} repository(ies)")
+		ctx = buildProjectContext(project, selectedTests, args)
+		print(f"  Found {len(ctx['repositories'])} repository(ies)")
 
-		if not repositories:
+		if not ctx["repositories"]:
 			print("  No repositories to scan")
 			continue
 
-		testFunctions = {
-			"repo_public_access": (testRepoPublicAccess, [project, repositories]),
-			"repo_vuln_scanning": (testRepoVulnScanning, [project, repositories]),
-			"repo_cmek_disabled": (testRepoCmekDisabled, [project, repositories]),
-			"repo_immutable_tags": (testRepoImmutableTags, [project, repositories]),
-			"repo_cleanup_policies": (testRepoCleanupPolicies, [project, repositories]),
-			"repo_labels_missing": (testRepoLabelsMissing, [project, repositories]),
-			"repo_broad_writer_access": (testRepoBroadWriterAccess, [project, repositories]),
-			"repo_virtual_config": (testRepoVirtualConfig, [project, repositories]),
-			"repo_remote_public_upstream": (testRepoRemotePublicUpstream, [project, repositories]),
-			"repo_sa_admin_access": (testRepoSaAdminAccess, [project, repositories]),
-			"repo_cross_project_access": (testRepoCrossProjectAccess, [project, repositories]),
-			"repo_images_with_vulnerabilities": (testRepoImagesWithVulnerabilities, [project, repositories]),
-			"repo_audit_logging_disabled": (testRepoAuditLoggingDisabled, [project, repositories]),
-			"repo_vpc_sc_not_configured": (testRepoVpcScNotConfigured, [project, repositories]),
-		}
-
-		testsToRun = [(k, v) for k, v in testFunctions.items() if not args.test or k == args.test]
-		
-		for testKey, (testFunc, testArgs) in testsToRun:
+		for testKey in selectedTests:
 			testInfo = TESTS[testKey]
 			print(f"\n  [{testInfo['id']}] Running: {testInfo['name']}...")
-			
-			# Progress bar over repositories
-			findings = []
-			for repo in tqdm(testArgs[1], desc="    Scanning repos", unit="repo", leave=False):
-				result = testFunc(testArgs[0], [repo])
-				findings.extend(result)
-			
+			start = time.time()
+			findings = runEvaluator(testKey, ctx)
+			elapsed = time.time() - start
+			if args.profile:
+				print(f"      eval_time={elapsed:.2f}s")
+
 			if findings:
 				print(f"      FAIL: {len(findings)} finding(s)")
-				for f in findings:
-					print(f"        - {f.get('resource', 'N/A')}: {f.get('issue', '')}")
+				for finding in findings:
+					print(f"        - {finding.get('resource', 'N/A')}: {finding.get('issue', '')}")
 			else:
-				print(f"      PASS: No issues found")
-			
+				print("      PASS: No issues found")
+
 			if testKey not in allResults["findings"]:
 				allResults["findings"][testKey] = []
 			allResults["findings"][testKey].extend(findings)
 
+		if args.profile:
+			print("\n  Collection Profile:")
+			for phase, duration in ctx["profile"].items():
+				print(f"    - {phase}: {duration:.2f}s")
+
+		if ctx["errors"] and args.profile:
+			print("\n  Collector Warnings:")
+			for err in ctx["errors"][:10]:
+				print(f"    - {err}")
+			if len(ctx["errors"]) > 10:
+				print(f"    - ... {len(ctx['errors']) - 10} more")
+
 	print("\n" + "=" * 70)
 	print("SCAN SUMMARY")
 	print("=" * 70)
-	
+
 	totalFindings = sum(len(f) for f in allResults["findings"].values())
 	print(f"\nTotal Findings: {totalFindings}")
 	print(f"Projects Scanned: {allResults['projects_scanned']}")
 	print()
-	
+
 	for testKey, findings in allResults["findings"].items():
 		if findings:
 			testInfo = TESTS[testKey]
@@ -762,6 +963,7 @@ Examples:
 
 	if args.csv:
 		saveFindingsToCsv(allResults, args.csv)
+
 
 if __name__ == "__main__":
 	main()

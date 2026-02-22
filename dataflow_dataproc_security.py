@@ -1,10 +1,22 @@
 #!/usr/bin/env python3
 
-import json
 import argparse
-import subprocess
 import csv
+import json
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+
+# Optional progress bar - falls back to no-op if tqdm not installed
+try:
+	from tqdm import tqdm
+except ImportError:
+	def tqdm(iterable, **kwargs):
+		return iterable
+	tqdm.write = print
 
 TESTS = {
 	"dataflow_public_ip": {
@@ -153,466 +165,572 @@ TESTS = {
 	}
 }
 
-# Execute a shell command and return output
-def runCmd(cmd):
-	result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-	return result.stdout.strip() if result.returncode == 0 else None
+TEST_DEPENDENCIES = {
+	"dataflow_public_ip": {"jobs"},
+	"dataflow_default_sa": {"jobs"},
+	"dataflow_cmek_disabled": {"jobs"},
+	"dataflow_no_vpc": {"jobs"},
+	"dataflow_vpc_sc_missing": {"vpc_perimeters"},
+	"dataflow_admin_permissions": {"project_policy"},
+	"dataflow_streaming_no_drain": {"jobs"},
+	"dataproc_public_ip": {"clusters"},
+	"dataproc_default_sa": {"clusters"},
+	"dataproc_cmek_disabled": {"clusters"},
+	"dataproc_shielded_vm": {"clusters"},
+	"dataproc_secure_boot": {"clusters"},
+	"dataproc_kerberos": {"clusters"},
+	"dataproc_component_gateway": {"clusters"},
+	"dataproc_os_login_disabled": {"clusters"},
+	"dataproc_staging_bucket_public": {"clusters", "bucket_iam"},
+	"dataproc_personal_auth_enabled": {"clusters"},
+	"dataproc_vpc_sc_missing": {"vpc_perimeters"},
+}
+
+def runCmdRaw(cmdArgs, timeout=90):
+	start = time.time()
+	cmdText = " ".join(cmdArgs)
+	try:
+		result = subprocess.run(cmdArgs, capture_output=True, text=True, timeout=timeout)
+	except subprocess.TimeoutExpired:
+		return None, f"Timeout after {timeout}s: {cmdText}", time.time() - start
+	except Exception as err:
+		return None, f"Command failed: {cmdText} | {err}", time.time() - start
+
+	elapsed = time.time() - start
+	if result.returncode != 0:
+		stderr = (result.stderr or "").strip()
+		return None, f"Exit {result.returncode}: {cmdText} | {stderr}", elapsed
+	return (result.stdout or "").strip(), None, elapsed
+
+
+def runCmdJson(cmdArgs, expect="list", timeout=90, errors=None, label="", profile=None):
+	defaultValue = [] if expect == "list" else {}
+	output, err, elapsed = runCmdRaw(cmdArgs, timeout=timeout)
+	if profile is not None:
+		profile.append({"label": label, "seconds": elapsed, "ok": err is None})
+	if err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: {err}")
+		return defaultValue
+	if not output:
+		return defaultValue
+	try:
+		parsed = json.loads(output)
+	except json.JSONDecodeError as err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: invalid JSON ({err})")
+		return defaultValue
+	if expect == "list" and not isinstance(parsed, list):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected list JSON")
+		return defaultValue
+	if expect == "dict" and not isinstance(parsed, dict):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected dict JSON")
+		return defaultValue
+	return parsed
+
+
+def runCmdJsonWithSpinner(cmdArgs, expect="list", timeout=90, errors=None, label="", profile=None, showProgress=True):
+	defaultValue = [] if expect == "list" else {}
+	result = {"data": defaultValue}
+	isTty = sys.stdout.isatty()
+	start = time.time()
+
+	def worker():
+		result["data"] = runCmdJson(
+			cmdArgs,
+			expect=expect,
+			timeout=timeout,
+			errors=errors,
+			label=label,
+			profile=profile,
+		)
+
+	thread = threading.Thread(target=worker, daemon=True)
+	thread.start()
+
+	if showProgress and isTty:
+		frames = ["|", "/", "-", "\\"]
+		frameIndex = 0
+		while thread.is_alive():
+			elapsed = time.time() - start
+			print(f"\r      {label} ... {frames[frameIndex % len(frames)]} {elapsed:.1f}s", end="", flush=True)
+			frameIndex += 1
+			thread.join(0.1)
+		thread.join()
+		elapsed = time.time() - start
+		print(f"\r      {label} done in {elapsed:.1f}s{' ' * 24}")
+	else:
+		print(f"      {label} started")
+		thread.join()
+		elapsed = time.time() - start
+		print(f"      {label} done in {elapsed:.1f}s")
+
+	return result["data"]
+
 
 # Print script banner
+
 def printBanner():
 	print("=" * 70)
 	print("GCP DATAFLOW & DATAPROC SECURITY SCANNER")
 	print(f"Scan Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 	print("=" * 70)
 
+
 # Print all tests that will be executed
+
 def printTests():
 	print("\nTESTS TO BE EXECUTED:")
 	print("-" * 70)
-	for testKey, testInfo in TESTS.items():
+	for _, testInfo in TESTS.items():
 		print(f"  [{testInfo['id']}] {testInfo['name']}")
 		print(f"         Severity: {testInfo['severity']} | CIS: {testInfo['cis_benchmark']}")
 		print(f"         {testInfo['description']}")
 		print()
 	print("-" * 70)
 
+
 # Get list of projects to scan
+
 def getProjects(specificProject=None):
 	if specificProject:
 		return [specificProject]
-	projectsOutput = runCmd("gcloud projects list --format='value(projectId)'")
+	projectsOutput, _, _ = runCmdRaw(["gcloud", "projects", "list", "--format=value(projectId)"])
 	if not projectsOutput:
 		return []
 	return projectsOutput.strip().split("\n")
 
-# Check for Dataflow jobs with public IP enabled
-def testDataflowPublicIp(project, jobs):
+
+def getTestDependencies(selectedTests):
+	deps = set()
+	for testKey in selectedTests:
+		deps.update(TEST_DEPENDENCIES.get(testKey, set()))
+	return deps
+
+
+def collectJobs(ctx):
+	ctx["jobs"] = runCmdJsonWithSpinner(
+		["gcloud", "dataflow", "jobs", "list", f"--project={ctx['project']}", "--format=json", "--status=active"],
+		expect="list",
+		errors=ctx["errors"],
+		label="dataflow.jobs.list",
+		profile=ctx["command_timings"],
+	)
+
+
+def collectClusters(ctx):
+	ctx["clusters"] = runCmdJsonWithSpinner(
+		["gcloud", "dataproc", "clusters", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list",
+		errors=ctx["errors"],
+		label="dataproc.clusters.list",
+		profile=ctx["command_timings"],
+	)
+
+
+def collectProjectPolicy(ctx):
+	ctx["project_policy"] = runCmdJsonWithSpinner(
+		["gcloud", "projects", "get-iam-policy", ctx["project"], "--format=json"],
+		expect="dict",
+		errors=ctx["errors"],
+		label="projects.get-iam-policy",
+		profile=ctx["command_timings"],
+	)
+
+
+def collectVpcPerimeters(ctx):
+	ctx["vpc_perimeters"] = runCmdJsonWithSpinner(
+		["gcloud", "access-context-manager", "perimeters", "list", "--format=json"],
+		expect="list",
+		errors=ctx["errors"],
+		label="access-context-manager.perimeters.list",
+		profile=ctx["command_timings"],
+	)
+
+
+def collectBucketIam(ctx):
+	workers = max(1, ctx["workers"])
+	errors = ctx["errors"]
+	profile = ctx["command_timings"]
+	buckets = set()
+	for cluster in ctx["clusters"]:
+		config = cluster.get("config", {})
+		for bucket in [config.get("configBucket", ""), config.get("tempBucket", "")]:
+			if bucket:
+				buckets.add(bucket)
+
+	def fetch(bucket):
+		output, err, elapsed = runCmdRaw(["gsutil", "iam", "get", f"gs://{bucket}"])
+		profile.append({"label": f"gsutil.iam.get:{bucket}", "seconds": elapsed, "ok": err is None})
+		if err and errors is not None:
+			errors.append(f"gsutil.iam.get:{bucket}: {err}")
+		return bucket, output or ""
+
+	with ThreadPoolExecutor(max_workers=workers) as executor:
+		futures = {executor.submit(fetch, bucket): bucket for bucket in buckets}
+		for future in tqdm(as_completed(futures), total=len(futures), desc="    Bucket IAM", unit="bucket", leave=False):
+			bucket, policyText = future.result()
+			ctx["bucket_iam_text"][bucket] = policyText
+
+
+# Evaluators
+
+def evaluateDataflowPublicIp(ctx):
 	findings = []
-	
-	for job in jobs:
-		jobName     = job.get("name", "")
-		jobId       = job.get("id", "")
-		environment = job.get("environment", {})
-		workerPools = environment.get("workerPools", [])
-		
-		for pool in workerPools:
+	for job in ctx["jobs"]:
+		jobName = job.get("name", "")
+		jobId = job.get("id", "")
+		for pool in job.get("environment", {}).get("workerPools", []):
 			ipConfig = pool.get("ipConfiguration", "")
 			if ipConfig != "WORKER_IP_PRIVATE":
 				findings.append({
 					"resource": jobName,
 					"job_id": jobId,
-					"project": project,
+					"project": ctx["project"],
 					"ip_config": ipConfig or "PUBLIC (default)",
-					"issue": "Dataflow job uses public IP addresses"
+					"issue": "Dataflow job uses public IP addresses",
 				})
 	return findings
 
-# Check for Dataflow jobs using default service account
-def testDataflowDefaultSa(project, jobs):
+
+def evaluateDataflowDefaultSa(ctx):
 	findings = []
-	
-	for job in jobs:
-		jobName     = job.get("name", "")
-		jobId       = job.get("id", "")
-		environment = job.get("environment", {})
-		
-		serviceAccount = environment.get("serviceAccountEmail", "")
+	for job in ctx["jobs"]:
+		jobName = job.get("name", "")
+		jobId = job.get("id", "")
+		serviceAccount = job.get("environment", {}).get("serviceAccountEmail", "")
 		if "-compute@developer.gserviceaccount.com" in serviceAccount or not serviceAccount:
 			findings.append({
 				"resource": jobName,
 				"job_id": jobId,
-				"project": project,
+				"project": ctx["project"],
 				"service_account": serviceAccount or "default",
-				"issue": "Dataflow job uses default compute service account"
+				"issue": "Dataflow job uses default compute service account",
 			})
 	return findings
 
-# Check for Dataflow jobs without CMEK encryption
-def testDataflowCmekDisabled(project, jobs):
+
+def evaluateDataflowCmekDisabled(ctx):
 	findings = []
-	
-	for job in jobs:
-		jobName     = job.get("name", "")
-		jobId       = job.get("id", "")
-		environment = job.get("environment", {})
-		
-		kmsKey = environment.get("serviceKmsKeyName", "")
+	for job in ctx["jobs"]:
+		jobName = job.get("name", "")
+		jobId = job.get("id", "")
+		kmsKey = job.get("environment", {}).get("serviceKmsKeyName", "")
 		if not kmsKey:
 			findings.append({
 				"resource": jobName,
 				"job_id": jobId,
-				"project": project,
-				"issue": "Dataflow job does not use CMEK encryption"
+				"project": ctx["project"],
+				"issue": "Dataflow job does not use CMEK encryption",
 			})
 	return findings
 
-# Check for Dataflow jobs not using a VPC network
-def testDataflowNoVpc(project, jobs):
+
+def evaluateDataflowNoVpc(ctx):
 	findings = []
-	
-	for job in jobs:
-		jobName     = job.get("name", "")
-		jobId       = job.get("id", "")
-		environment = job.get("environment", {})
-		workerPools = environment.get("workerPools", [])
-		
-		for pool in workerPools:
-			network    = pool.get("network", "")
-			subNetwork = pool.get("subnetwork", "")
-			
-			if not network and not subNetwork:
+	for job in ctx["jobs"]:
+		jobName = job.get("name", "")
+		jobId = job.get("id", "")
+		for pool in job.get("environment", {}).get("workerPools", []):
+			network = pool.get("network", "")
+			subnetwork = pool.get("subnetwork", "")
+			if not network and not subnetwork:
 				findings.append({
 					"resource": jobName,
 					"job_id": jobId,
-					"project": project,
-					"issue": "Dataflow job does not specify VPC network"
+					"project": ctx["project"],
+					"issue": "Dataflow job does not specify VPC network",
 				})
 	return findings
 
-# Check for Dataproc clusters with public IP enabled
-def testDataprocPublicIp(project, clusters):
+
+def _isProjectInPerimeter(project, perimeters):
+	for perimeter in perimeters:
+		for resource in perimeter.get("status", {}).get("resources", []):
+			if f"projects/{project}" in resource:
+				return True
+	return False
+
+
+def evaluateDataflowVpcScMissing(ctx):
+	if not _isProjectInPerimeter(ctx["project"], ctx["vpc_perimeters"]):
+		return [{
+			"resource": ctx["project"],
+			"project": ctx["project"],
+			"issue": "Project with Dataflow jobs is not protected by VPC Service Controls",
+		}]
+	return []
+
+
+def evaluateDataflowAdminPermissions(ctx):
 	findings = []
-	
-	for cluster in clusters:
-		clusterName = cluster.get("clusterName", "")
-		config      = cluster.get("config", {})
-		gceConfig   = config.get("gceClusterConfig", {})
-		
-		internalOnly = gceConfig.get("internalIpOnly", False)
+	riskyRoles = ["roles/dataflow.admin", "roles/dataflow.developer", "roles/editor", "roles/owner"]
+	for binding in ctx["project_policy"].get("bindings", []):
+		role = binding.get("role", "")
+		if role in riskyRoles:
+			for member in binding.get("members", []):
+				if "allUsers" in member or "allAuthenticatedUsers" in member:
+					findings.append({
+						"resource": ctx["project"],
+						"project": ctx["project"],
+						"role": role,
+						"member": member,
+						"issue": f"Public Dataflow access via {role} to {member}",
+					})
+				elif "user:" in member and role in ["roles/dataflow.admin", "roles/dataflow.developer"]:
+					findings.append({
+						"resource": ctx["project"],
+						"project": ctx["project"],
+						"role": role,
+						"member": member,
+						"issue": f"User has {role} - can create jobs to exfiltrate data",
+					})
+	return findings
+
+
+def evaluateDataflowStreamingNoDrain(ctx):
+	findings = []
+	for job in ctx["jobs"]:
+		if job.get("type", "") == "JOB_TYPE_STREAMING":
+			findings.append({
+				"resource": job.get("name", ""),
+				"job_id": job.get("id", ""),
+				"project": ctx["project"],
+				"job_type": job.get("type", ""),
+				"issue": "Streaming job - verify drain/update procedures protect in-flight data",
+			})
+	return findings
+
+
+def evaluateDataprocPublicIp(ctx):
+	findings = []
+	for cluster in ctx["clusters"]:
+		internalOnly = cluster.get("config", {}).get("gceClusterConfig", {}).get("internalIpOnly", False)
 		if not internalOnly:
 			findings.append({
-				"resource": clusterName,
-				"project": project,
-				"issue": "Dataproc cluster has public IP enabled"
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
+				"issue": "Dataproc cluster has public IP enabled",
 			})
 	return findings
 
-# Check for Dataproc clusters using default service account
-def testDataprocDefaultSa(project, clusters):
+
+def evaluateDataprocDefaultSa(ctx):
 	findings = []
-	
-	for cluster in clusters:
-		clusterName = cluster.get("clusterName", "")
-		config      = cluster.get("config", {})
-		gceConfig   = config.get("gceClusterConfig", {})
-		
-		serviceAccount = gceConfig.get("serviceAccount", "")
+	for cluster in ctx["clusters"]:
+		serviceAccount = cluster.get("config", {}).get("gceClusterConfig", {}).get("serviceAccount", "")
 		if "-compute@developer.gserviceaccount.com" in serviceAccount or not serviceAccount:
 			findings.append({
-				"resource": clusterName,
-				"project": project,
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
 				"service_account": serviceAccount or "default",
-				"issue": "Dataproc cluster uses default compute service account"
+				"issue": "Dataproc cluster uses default compute service account",
 			})
 	return findings
 
-# Check for Dataproc clusters without CMEK encryption
-def testDataprocCmekDisabled(project, clusters):
+
+def evaluateDataprocCmekDisabled(ctx):
 	findings = []
-	
-	for cluster in clusters:
-		clusterName      = cluster.get("clusterName", "")
-		config           = cluster.get("config", {})
-		encryptionConfig = config.get("encryptionConfig", {})
-		
-		kmsKey = encryptionConfig.get("gcePdKmsKeyName", "")
+	for cluster in ctx["clusters"]:
+		kmsKey = cluster.get("config", {}).get("encryptionConfig", {}).get("gcePdKmsKeyName", "")
 		if not kmsKey:
 			findings.append({
-				"resource": clusterName,
-				"project": project,
-				"issue": "Dataproc cluster does not use CMEK encryption"
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
+				"issue": "Dataproc cluster does not use CMEK encryption",
 			})
 	return findings
 
-# Check for Dataproc clusters without Shielded VMs
-def testDataprocShieldedVm(project, clusters):
+
+def evaluateDataprocShieldedVm(ctx):
 	findings = []
-	
-	for cluster in clusters:
-		clusterName = cluster.get("clusterName", "")
-		config      = cluster.get("config", {})
-		gceConfig   = config.get("gceClusterConfig", {})
-		
-		shieldedConfig      = gceConfig.get("shieldedInstanceConfig", {})
-		vtpmEnabled         = shieldedConfig.get("enableVtpm", False)
-		integrityMonitoring = shieldedConfig.get("enableIntegrityMonitoring", False)
-		
+	for cluster in ctx["clusters"]:
+		shielded = cluster.get("config", {}).get("gceClusterConfig", {}).get("shieldedInstanceConfig", {})
+		vtpmEnabled = shielded.get("enableVtpm", False)
+		integrityMonitoring = shielded.get("enableIntegrityMonitoring", False)
 		if not vtpmEnabled or not integrityMonitoring:
 			findings.append({
-				"resource": clusterName,
-				"project": project,
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
 				"vtpm": vtpmEnabled,
 				"integrity_monitoring": integrityMonitoring,
-				"issue": "Dataproc cluster does not have full Shielded VM enabled"
+				"issue": "Dataproc cluster does not have full Shielded VM enabled",
 			})
 	return findings
 
-# Check for Dataproc clusters without Secure Boot enabled
-def testDataprocSecureBoot(project, clusters):
+
+def evaluateDataprocSecureBoot(ctx):
 	findings = []
-	
-	for cluster in clusters:
-		clusterName = cluster.get("clusterName", "")
-		config      = cluster.get("config", {})
-		gceConfig   = config.get("gceClusterConfig", {})
-		
-		shieldedConfig = gceConfig.get("shieldedInstanceConfig", {})
-		secureBoot     = shieldedConfig.get("enableSecureBoot", False)
-		
+	for cluster in ctx["clusters"]:
+		secureBoot = cluster.get("config", {}).get("gceClusterConfig", {}).get("shieldedInstanceConfig", {}).get("enableSecureBoot", False)
 		if not secureBoot:
 			findings.append({
-				"resource": clusterName,
-				"project": project,
-				"issue": "Dataproc cluster does not have Secure Boot enabled"
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
+				"issue": "Dataproc cluster does not have Secure Boot enabled",
 			})
 	return findings
 
-# Check for Dataproc clusters without Kerberos authentication
-def testDataprocKerberos(project, clusters):
+
+def evaluateDataprocKerberos(ctx):
 	findings = []
-	
-	for cluster in clusters:
-		clusterName    = cluster.get("clusterName", "")
-		config         = cluster.get("config", {})
-		securityConfig = config.get("securityConfig", {})
-		
-		kerberosConfig  = securityConfig.get("kerberosConfig", {})
-		kerberosEnabled = kerberosConfig.get("enableKerberos", False)
-		
+	for cluster in ctx["clusters"]:
+		kerberosEnabled = cluster.get("config", {}).get("securityConfig", {}).get("kerberosConfig", {}).get("enableKerberos", False)
 		if not kerberosEnabled:
 			findings.append({
-				"resource": clusterName,
-				"project": project,
-				"issue": "Dataproc cluster does not have Kerberos authentication enabled"
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
+				"issue": "Dataproc cluster does not have Kerberos authentication enabled",
 			})
 	return findings
 
-# Check if project with Dataflow is protected by VPC Service Controls
-def testDataflowVpcScMissing(project):
-	findings = []
-	
-	# Check if project is in a VPC-SC perimeter
-	perimetersJson = runCmd(
-		f"gcloud access-context-manager perimeters list --format=json 2>/dev/null"
-	)
-	
-	projectInPerimeter = False
-	if perimetersJson:
-		try:
-			perimeters = json.loads(perimetersJson)
-			for perimeter in perimeters:
-				resources = perimeter.get("status", {}).get("resources", [])
-				for resource in resources:
-					if f"projects/{project}" in resource:
-						projectInPerimeter = True
-						break
-		except json.JSONDecodeError:
-			pass
-	
-	if not projectInPerimeter:
-		findings.append({
-			"resource": project,
-			"project": project,
-			"issue": "Project with Dataflow jobs is not protected by VPC Service Controls"
-		})
-	
-	return findings
 
-# Check for overly permissive Dataflow IAM bindings
-def testDataflowAdminPermissions(project):
+def evaluateDataprocComponentGateway(ctx):
 	findings = []
-	
-	iamJson = runCmd(
-		f"gcloud projects get-iam-policy {project} --format=json 2>/dev/null"
-	)
-	
-	if iamJson:
-		try:
-			policy   = json.loads(iamJson)
-			bindings = policy.get("bindings", [])
-			
-			riskyRoles = [
-				"roles/dataflow.admin",
-				"roles/dataflow.developer",
-				"roles/editor",
-				"roles/owner"
-			]
-			
-			for binding in bindings:
-				role = binding.get("role", "")
-				if role in riskyRoles:
-					members = binding.get("members", [])
-					for member in members:
-						if "allUsers" in member or "allAuthenticatedUsers" in member:
-							findings.append({
-								"resource": project,
-								"project": project,
-								"role": role,
-								"member": member,
-								"issue": f"Public Dataflow access via {role} to {member}"
-							})
-						elif "user:" in member and role in ["roles/dataflow.admin", "roles/dataflow.developer"]:
-							# Individual users with dataflow admin/developer should be reviewed
-							findings.append({
-								"resource": project,
-								"project": project,
-								"role": role,
-								"member": member,
-								"issue": f"User has {role} - can create jobs to exfiltrate data"
-							})
-		except json.JSONDecodeError:
-			pass
-	
-	return findings
-
-# Check for streaming jobs without drain protection
-def testDataflowStreamingNoDrain(project, jobs):
-	findings = []
-	
-	for job in jobs:
-		jobName = job.get("name", "")
-		jobId   = job.get("id", "")
-		jobType = job.get("type", "")
-		
-		# Check if streaming job
-		if jobType == "JOB_TYPE_STREAMING":
-			# Streaming jobs should have update/drain considerations
-			environment     = job.get("environment", {})
-			
-			# Check if job has streaming engine (more resilient)
-			streamingEngine = environment.get("flexResourceSchedulingGoal", "")
-			
-			findings.append({
-				"resource": jobName,
-				"job_id": jobId,
-				"project": project,
-				"job_type": jobType,
-				"issue": "Streaming job - verify drain/update procedures protect in-flight data"
-			})
-	
-	return findings
-
-# Check for Dataproc clusters with Component Gateway exposing web UIs
-def testDataprocComponentGateway(project, clusters):
-	findings = []
-	
-	for cluster in clusters:
-		clusterName    = cluster.get("clusterName", "")
-		config         = cluster.get("config", {})
-		endpointConfig = config.get("endpointConfig", {})
-		
-		gatewayEnabled = endpointConfig.get("enableHttpPortAccess", False)
+	for cluster in ctx["clusters"]:
+		gatewayEnabled = cluster.get("config", {}).get("endpointConfig", {}).get("enableHttpPortAccess", False)
 		if gatewayEnabled:
 			findings.append({
-				"resource": clusterName,
-				"project": project,
-				"issue": "Dataproc Component Gateway enabled - Spark/Hadoop UIs exposed"
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
+				"issue": "Dataproc Component Gateway enabled - Spark/Hadoop UIs exposed",
 			})
-	
 	return findings
 
-# Check for Dataproc clusters without OS Login enabled
-def testDataprocOsLoginDisabled(project, clusters):
+
+def evaluateDataprocOsLoginDisabled(ctx):
 	findings = []
-	
-	for cluster in clusters:
-		clusterName = cluster.get("clusterName", "")
-		config      = cluster.get("config", {})
-		gceConfig   = config.get("gceClusterConfig", {})
-		
-		metadata = gceConfig.get("metadata", {})
-		osLogin  = metadata.get("enable-oslogin", "false").lower()
-		
+	for cluster in ctx["clusters"]:
+		osLogin = cluster.get("config", {}).get("gceClusterConfig", {}).get("metadata", {}).get("enable-oslogin", "false").lower()
 		if osLogin != "true":
 			findings.append({
-				"resource": clusterName,
-				"project": project,
-				"issue": "Dataproc cluster does not have OS Login enabled"
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
+				"issue": "Dataproc cluster does not have OS Login enabled",
 			})
-	
 	return findings
 
-# Check for Dataproc staging buckets with public access
-def testDataprocStagingBucketPublic(project, clusters):
+
+def evaluateDataprocStagingBucketPublic(ctx):
 	findings = []
-	
-	for cluster in clusters:
+	for cluster in ctx["clusters"]:
 		clusterName = cluster.get("clusterName", "")
-		config      = cluster.get("config", {})
-		
-		stagingBucket = config.get("configBucket", "")
-		tempBucket    = config.get("tempBucket", "")
-		
-		for bucketName in [stagingBucket, tempBucket]:
-			if bucketName:
-				# Check bucket IAM
-				iamJson = runCmd(
-					f"gsutil iam get gs://{bucketName} 2>/dev/null"
-				)
-				
-				if iamJson and ("allUsers" in iamJson or "allAuthenticatedUsers" in iamJson):
+		config = cluster.get("config", {})
+		for bucket in [config.get("configBucket", ""), config.get("tempBucket", "")]:
+			if bucket:
+				policyText = ctx["bucket_iam_text"].get(bucket, "")
+				if "allUsers" in policyText or "allAuthenticatedUsers" in policyText:
 					findings.append({
 						"resource": clusterName,
-						"project": project,
-						"bucket": bucketName,
-						"issue": f"Dataproc staging bucket {bucketName} has public access"
+						"project": ctx["project"],
+						"bucket": bucket,
+						"issue": f"Dataproc staging bucket {bucket} has public access",
 					})
-	
 	return findings
 
-# Check for Dataproc clusters with personal authentication mode
-def testDataprocPersonalAuthEnabled(project, clusters):
+
+def evaluateDataprocPersonalAuthEnabled(ctx):
 	findings = []
-	
-	for cluster in clusters:
-		clusterName    = cluster.get("clusterName", "")
-		config         = cluster.get("config", {})
-		securityConfig = config.get("securityConfig", {})
-		
-		identityConfig            = securityConfig.get("identityConfig", {})
-		userServiceAccountMapping = identityConfig.get("userServiceAccountMapping", {})
-		
-		if userServiceAccountMapping:
+	for cluster in ctx["clusters"]:
+		mapping = cluster.get("config", {}).get("securityConfig", {}).get("identityConfig", {}).get("userServiceAccountMapping", {})
+		if mapping:
 			findings.append({
-				"resource": clusterName,
-				"project": project,
-				"issue": "Dataproc cluster has personal authentication mode enabled"
+				"resource": cluster.get("clusterName", ""),
+				"project": ctx["project"],
+				"issue": "Dataproc cluster has personal authentication mode enabled",
 			})
-	
 	return findings
 
-# Check if project with Dataproc is protected by VPC Service Controls
-def testDataprocVpcScMissing(project):
-	findings = []
-	
-	# Check if project is in a VPC-SC perimeter
-	perimetersJson = runCmd(
-		f"gcloud access-context-manager perimeters list --format=json 2>/dev/null"
-	)
-	
-	projectInPerimeter = False
-	if perimetersJson:
-		try:
-			perimeters = json.loads(perimetersJson)
-			for perimeter in perimeters:
-				resources = perimeter.get("status", {}).get("resources", [])
-				for resource in resources:
-					if f"projects/{project}" in resource:
-						projectInPerimeter = True
-						break
-		except json.JSONDecodeError:
-			pass
-	
-	if not projectInPerimeter:
-		findings.append({
-			"resource": project,
-			"project": project,
-			"issue": "Project with Dataproc clusters is not protected by VPC Service Controls"
-		})
-	
-	return findings
+
+def evaluateDataprocVpcScMissing(ctx):
+	if not _isProjectInPerimeter(ctx["project"], ctx["vpc_perimeters"]):
+		return [{
+			"resource": ctx["project"],
+			"project": ctx["project"],
+			"issue": "Project with Dataproc clusters is not protected by VPC Service Controls",
+		}]
+	return []
+
+
+TEST_EVALUATORS = {
+	"dataflow_public_ip": evaluateDataflowPublicIp,
+	"dataflow_default_sa": evaluateDataflowDefaultSa,
+	"dataflow_cmek_disabled": evaluateDataflowCmekDisabled,
+	"dataflow_no_vpc": evaluateDataflowNoVpc,
+	"dataflow_vpc_sc_missing": evaluateDataflowVpcScMissing,
+	"dataflow_admin_permissions": evaluateDataflowAdminPermissions,
+	"dataflow_streaming_no_drain": evaluateDataflowStreamingNoDrain,
+	"dataproc_public_ip": evaluateDataprocPublicIp,
+	"dataproc_default_sa": evaluateDataprocDefaultSa,
+	"dataproc_cmek_disabled": evaluateDataprocCmekDisabled,
+	"dataproc_shielded_vm": evaluateDataprocShieldedVm,
+	"dataproc_secure_boot": evaluateDataprocSecureBoot,
+	"dataproc_kerberos": evaluateDataprocKerberos,
+	"dataproc_component_gateway": evaluateDataprocComponentGateway,
+	"dataproc_os_login_disabled": evaluateDataprocOsLoginDisabled,
+	"dataproc_staging_bucket_public": evaluateDataprocStagingBucketPublic,
+	"dataproc_personal_auth_enabled": evaluateDataprocPersonalAuthEnabled,
+	"dataproc_vpc_sc_missing": evaluateDataprocVpcScMissing,
+}
+
+
+def buildProjectContext(project, selectedTests, args):
+	ctx = {
+		"project": project,
+		"workers": args.workers,
+		"jobs": [],
+		"clusters": [],
+		"project_policy": {},
+		"vpc_perimeters": [],
+		"bucket_iam_text": {},
+		"errors": [],
+		"profile": {},
+		"command_timings": [],
+	}
+	deps = getTestDependencies(selectedTests)
+	phases = []
+	if "jobs" in deps:
+		phases.append("jobs")
+	if "clusters" in deps or "bucket_iam" in deps:
+		phases.append("clusters")
+	if "project_policy" in deps:
+		phases.append("project_policy")
+	if "vpc_perimeters" in deps:
+		phases.append("vpc_perimeters")
+
+	for phase in tqdm(phases, desc="    Core collection", unit="step", leave=False):
+		if phase == "jobs":
+			start = time.time()
+			collectJobs(ctx)
+			ctx["profile"]["jobs_collection_s"] = time.time() - start
+		elif phase == "clusters":
+			start = time.time()
+			collectClusters(ctx)
+			ctx["profile"]["clusters_collection_s"] = time.time() - start
+			if "bucket_iam" in deps and ctx["clusters"]:
+				start = time.time()
+				collectBucketIam(ctx)
+				ctx["profile"]["bucket_iam_collection_s"] = time.time() - start
+		elif phase == "project_policy":
+			start = time.time()
+			collectProjectPolicy(ctx)
+			ctx["profile"]["project_policy_collection_s"] = time.time() - start
+		elif phase == "vpc_perimeters":
+			start = time.time()
+			collectVpcPerimeters(ctx)
+			ctx["profile"]["vpc_perimeter_collection_s"] = time.time() - start
+
+	return ctx
+
+
+def runEvaluator(testKey, ctx):
+	return TEST_EVALUATORS[testKey](ctx)
+
 
 # Save all findings to a CSV file
+
 def saveFindingsToCsv(allResults, csvFile):
 	csvRows = []
 	for testKey, findings in allResults["findings"].items():
@@ -631,15 +749,16 @@ def saveFindingsToCsv(allResults, csvFile):
 				"risk_reason": testInfo.get("risk_reason", ""),
 			})
 	if csvRows:
-		fieldNames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", 
-					  "project", "resource", "region", "issue", "risk_reason"]
-		with open(csvFile, 'w', newline='') as f:
-			writer = csv.DictWriter(f, fieldnames=fieldNames)
+		fieldNames = ["scan_time", "test_id", "test_name", "severity", "cis_benchmark", "project", "resource", "region", "issue", "risk_reason"]
+		with open(csvFile, "w", newline="") as fileObj:
+			writer = csv.DictWriter(fileObj, fieldnames=fieldNames)
 			writer.writeheader()
 			writer.writerows(csvRows)
 		print(f"\n[+] Results saved to: {csvFile}")
-	else:
-		print(f"\n[+] No findings to save")
+		return len(csvRows)
+	print("\n[+] No findings to save")
+	return 0
+
 
 def main():
 	parser = argparse.ArgumentParser(
@@ -657,105 +776,82 @@ Examples:
 	parser.add_argument("--list-tests", action="store_true", help="List all available tests")
 	parser.add_argument("--output", choices=["text", "json"], default="text", help="Output format")
 	parser.add_argument("--csv", help="Save results to CSV file (e.g., results.csv)")
+	parser.add_argument("--workers", type=int, default=4, help="Max concurrent CLI collectors (default: 4)")
+	parser.add_argument("--profile", action="store_true", help="Print phase timing breakdown")
 	args = parser.parse_args()
 
 	if args.list_tests:
 		printTests()
 		return
+	if args.workers < 1:
+		print("ERROR: --workers must be >= 1")
+		return
+	if args.test and args.test not in TESTS:
+		print(f"ERROR: Unknown test: {args.test}")
+		return
 
 	printBanner()
 	printTests()
-	
 	projects = getProjects(args.project)
 	if not projects:
 		print("ERROR: No projects found.")
 		return
 
 	print(f"\nScanning {len(projects)} project(s)...\n")
-
 	allResults = {
 		"scan_time": datetime.now().isoformat(),
 		"projects_scanned": len(projects),
-		"findings": {}
+		"findings": {},
 	}
+	selectedTests = [key for key in TESTS if not args.test or args.test == key]
 
 	for project in projects:
-		print(f"\n{'='*70}")
-		print(f"PROJECT: {project}")
-		print(f"{'='*70}")
+		print(f"\n{'=' * 70}")
+		print(f"PROJECT: {project} | Dataflow/Dataproc Security")
+		print(f"{'=' * 70}")
 
-		# Fetch Dataflow jobs
-		jobsJson = runCmd(
-			f"gcloud dataflow jobs list --project={project} --format=json --status=active 2>/dev/null"
-		)
-		jobs = json.loads(jobsJson) if jobsJson else []
-		print(f"  Found {len(jobs)} active Dataflow job(s)")
+		ctx = buildProjectContext(project, selectedTests, args)
+		print(f"  Found {len(ctx['jobs'])} active Dataflow job(s)")
+		print(f"  Found {len(ctx['clusters'])} Dataproc cluster(s)")
 
-		# Fetch Dataproc clusters
-		clustersJson = runCmd(
-			f"gcloud dataproc clusters list --project={project} --format=json 2>/dev/null"
-		)
-		clusters = json.loads(clustersJson) if clustersJson else []
-		print(f"  Found {len(clusters)} Dataproc cluster(s)")
-
-		# Run Dataflow tests
-		dataflowTests = {
-			"dataflow_public_ip": (testDataflowPublicIp, [project, jobs]),
-			"dataflow_default_sa": (testDataflowDefaultSa, [project, jobs]),
-			"dataflow_cmek_disabled": (testDataflowCmekDisabled, [project, jobs]),
-			"dataflow_no_vpc": (testDataflowNoVpc, [project, jobs]),
-			"dataflow_vpc_sc_missing": (testDataflowVpcScMissing, [project]),
-			"dataflow_admin_permissions": (testDataflowAdminPermissions, [project]),
-			"dataflow_streaming_no_drain": (testDataflowStreamingNoDrain, [project, jobs]),
-		}
-
-		# Run Dataproc tests
-		dataprocTests = {
-			"dataproc_public_ip": (testDataprocPublicIp, [project, clusters]),
-			"dataproc_default_sa": (testDataprocDefaultSa, [project, clusters]),
-			"dataproc_cmek_disabled": (testDataprocCmekDisabled, [project, clusters]),
-			"dataproc_shielded_vm": (testDataprocShieldedVm, [project, clusters]),
-			"dataproc_secure_boot": (testDataprocSecureBoot, [project, clusters]),
-			"dataproc_kerberos": (testDataprocKerberos, [project, clusters]),
-			"dataproc_component_gateway": (testDataprocComponentGateway, [project, clusters]),
-			"dataproc_os_login_disabled": (testDataprocOsLoginDisabled, [project, clusters]),
-			"dataproc_staging_bucket_public": (testDataprocStagingBucketPublic, [project, clusters]),
-			"dataproc_personal_auth_enabled": (testDataprocPersonalAuthEnabled, [project, clusters]),
-			"dataproc_vpc_sc_missing": (testDataprocVpcScMissing, [project]),
-		}
-
-		allTests = {**dataflowTests, **dataprocTests}
-
-		for testKey, (testFunc, testArgs) in allTests.items():
-			if args.test and args.test != testKey:
-				continue
-				
+		for testKey in selectedTests:
 			testInfo = TESTS[testKey]
 			print(f"\n  [{testInfo['id']}] Running: {testInfo['name']}...")
-			
-			findings = testFunc(*testArgs)
-			
+			start = time.time()
+			findings = runEvaluator(testKey, ctx)
+			elapsed = time.time() - start
 			if findings:
 				print(f"      FAIL: {len(findings)} finding(s)")
-				for f in findings:
-					print(f"        - {f.get('resource', 'N/A')}: {f.get('issue', '')}")
+				for finding in findings:
+					print(f"        - {finding.get('resource', 'N/A')}: {finding.get('issue', '')}")
 			else:
-				print(f"      PASS: No issues found")
-			
-			if testKey not in allResults["findings"]:
-				allResults["findings"][testKey] = []
-			allResults["findings"][testKey].extend(findings)
+				print("      PASS: No issues found")
+			if args.profile:
+				print(f"      eval_time={elapsed:.2f}s")
+			allResults["findings"].setdefault(testKey, []).extend(findings)
 
-	# Final Summary
+		if args.profile:
+			print("\n  Collection Profile:")
+			for phase, duration in ctx["profile"].items():
+				print(f"    - {phase}: {duration:.2f}s")
+			print("  Command Timings:")
+			for item in sorted(ctx["command_timings"], key=lambda x: x["seconds"], reverse=True)[:10]:
+				status = "ok" if item["ok"] else "fail"
+				print(f"    - {item['label']}: {item['seconds']:.2f}s ({status})")
+		if ctx["errors"] and args.profile:
+			print("\n  Collector Warnings:")
+			for err in ctx["errors"][:10]:
+				print(f"    - {err}")
+			if len(ctx["errors"]) > 10:
+				print(f"    - ... {len(ctx['errors']) - 10} more")
+
 	print("\n" + "=" * 70)
 	print("SCAN SUMMARY")
 	print("=" * 70)
-	
 	totalFindings = sum(len(f) for f in allResults["findings"].values())
 	print(f"\nTotal Findings: {totalFindings}")
 	print(f"Projects Scanned: {allResults['projects_scanned']}")
 	print()
-	
 	for testKey, findings in allResults["findings"].items():
 		if findings:
 			testInfo = TESTS[testKey]
@@ -763,9 +859,9 @@ Examples:
 
 	if args.output == "json":
 		print("\n" + json.dumps(allResults, indent=2))
-
 	if args.csv:
 		saveFindingsToCsv(allResults, args.csv)
+
 
 if __name__ == "__main__":
 	main()
