@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Simple Streamlit dashboard for GCP findings CSV files."""
+
+#Simple Streamlit dashboard for GCP findings CSV files.
+#Functional but instructions not posted yet. 
 
 from pathlib import Path
 from typing import List
