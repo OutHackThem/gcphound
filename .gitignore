@@ -19,7 +19,15 @@ report.html
 graph.svg
 *.mmd
 findings/
+audit_results/
 *.bak
+
+# Node
+node_modules/
+package-lock.json
+
+# Docs (generated)
+docs/
 
 # macOS
 .DS_Store

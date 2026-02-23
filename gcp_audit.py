@@ -22,112 +22,112 @@ VERSION = "1.0.0"
 
 SCANNERS = {
 	"iam": {
-		"script": "iam_security.py",
+		"script": "scanners/iam_security.py",
 		"name": "IAM Security",
 		"type": "project",
 		"tests": 13,
 		"description": "Service accounts, IAM bindings, delegation, separation of duties",
 	},
 	"compute": {
-		"script": "compute_engine_security.py",
+		"script": "scanners/compute_engine_security.py",
 		"name": "Compute Engine Security",
 		"type": "project",
 		"tests": 10,
 		"description": "VM instances, disks, snapshots, serial ports, OS login",
 	},
 	"storage": {
-		"script": "cloud_storage_security.py",
+		"script": "scanners/cloud_storage_security.py",
 		"name": "Cloud Storage Security",
 		"type": "project",
 		"tests": 14,
 		"description": "Buckets, ACLs, encryption, versioning, retention, logging",
 	},
 	"sql": {
-		"script": "cloud_sql_security.py",
+		"script": "scanners/cloud_sql_security.py",
 		"name": "Cloud SQL Security",
 		"type": "project",
 		"tests": 17,
 		"description": "Database instances, SSL, backups, public IPs, flags",
 	},
 	"network": {
-		"script": "network_security.py",
+		"script": "scanners/network_security.py",
 		"name": "Network Security",
 		"type": "project",
 		"tests": 12,
 		"description": "Firewall rules, VPCs, subnets, load balancers, DNS",
 	},
 	"gke": {
-		"script": "gke_security.py",
+		"script": "scanners/gke_security.py",
 		"name": "GKE Security",
 		"type": "project",
 		"tests": 21,
 		"description": "Clusters, node pools, RBAC, network policies, workload identity",
 	},
 	"kms": {
-		"script": "kms_security.py",
+		"script": "scanners/kms_security.py",
 		"name": "KMS Security",
 		"type": "project",
 		"tests": 9,
 		"description": "Key rings, crypto keys, rotation, IAM, HSM",
 	},
 	"functions": {
-		"script": "cloud_functions_security.py",
+		"script": "scanners/cloud_functions_security.py",
 		"name": "Cloud Functions Security",
 		"type": "project",
 		"tests": 17,
 		"description": "Functions, triggers, networking, secrets, service accounts",
 	},
 	"run": {
-		"script": "cloud_run_security.py",
+		"script": "scanners/cloud_run_security.py",
 		"name": "Cloud Run Security",
 		"type": "project",
 		"tests": 15,
 		"description": "Services, revisions, ingress, VPC connectors, auth",
 	},
 	"bigquery": {
-		"script": "bigquery_security.py",
+		"script": "scanners/bigquery_security.py",
 		"name": "BigQuery Security",
 		"type": "project",
 		"tests": 11,
 		"description": "Datasets, tables, encryption, access controls, audit",
 	},
 	"logging": {
-		"script": "logging_monitoring_security.py",
+		"script": "scanners/logging_monitoring_security.py",
 		"name": "Logging & Monitoring Security",
 		"type": "project",
 		"tests": 10,
 		"description": "Log sinks, metrics, alerts, audit logs, retention",
 	},
 	"pubsub": {
-		"script": "pubsub_security.py",
+		"script": "scanners/pubsub_security.py",
 		"name": "Pub/Sub Security",
 		"type": "project",
 		"tests": 10,
 		"description": "Topics, subscriptions, encryption, IAM, dead letters",
 	},
 	"artifact_registry": {
-		"script": "artifact_registry_security.py",
+		"script": "scanners/artifact_registry_security.py",
 		"name": "Artifact Registry Security",
 		"type": "project",
 		"tests": 14,
 		"description": "Repositories, images, vulnerability scanning, IAM",
 	},
 	"dataflow_dataproc": {
-		"script": "dataflow_dataproc_security.py",
+		"script": "scanners/dataflow_dataproc_security.py",
 		"name": "Dataflow & Dataproc Security",
 		"type": "project",
 		"tests": 18,
 		"description": "Jobs, clusters, encryption, networking, service accounts",
 	},
 	"secret_manager": {
-		"script": "secret_manager_security.py",
+		"script": "scanners/secret_manager_security.py",
 		"name": "Secret Manager Security",
 		"type": "project",
 		"tests": 10,
 		"description": "Secrets, versions, rotation, replication, CMEK",
 	},
 	"scc": {
-		"script": "scc_security.py",
+		"script": "scanners/scc_security.py",
 		"name": "Security Command Center",
 		"type": "org",
 		"tests": 10,
@@ -911,7 +911,7 @@ def _h(text):
 
 # Run summarize_findings.py on the output directory
 def runAutoSummary(outputDir, scriptDir):
-	summaryScript = os.path.join(scriptDir, "summarize_findings.py")
+	summaryScript = os.path.join(scriptDir, "tools", "summarize_findings.py")
 	if not os.path.isfile(summaryScript):
 		print(f"  {Colors.YELLOW}Warning: summarize_findings.py not found, skipping summary{Colors.RESET}")
 		return
