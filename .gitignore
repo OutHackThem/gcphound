@@ -1,11 +1,8 @@
-# Beads - sensitive/local files
-.beads/*.db
-.beads/*.db-*
-.beads/daemon.*
-.beads/bd.sock
-.beads/.jsonl.lock
-.beads/.local_version
-.beads/sync-state.json
+# Beads - local issue tracking
+.beads/
+
+# GitHub config (workflows, etc.)
+.github/
 
 # Git
 .git/
