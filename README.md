@@ -2,189 +2,36 @@
 
 GCP Security Audit & Attack Surface Mapping Tool.
 
-GCPHound is a comprehensive security assessment toolkit for Google Cloud Platform. It discovers all resources in a GCP project, maps external-facing attack surfaces, identifies privilege escalation paths, and runs 200+ security checks across 16 service-specific scanners. Each scanner can be run individually or orchestrated together via the central audit tool.
+GCPHound is a comprehensive security auditing toolkit for Google Cloud Platform, built from real world cloud security testing and large scale production environments, with integrated attack surface and exposure analysis.
 
-> **Note:** All scanners use the `gcloud` CLI under the hood. Configure `gcloud` with a **read-only / Viewer role** service account that has access to your target project. The tool is designed to scan one project at a time using the `--project PROJECT_ID` parameter.
+While using industry tools such as ScoutSuite and Prowler across complex GCP environments, I consistently encountered missing security checks, limited visibility into attack paths, and little context around blast radius. Drawing on hands on GCP security engineering and offensive testing experience, GCPHound was created to close those gaps.
 
-## Features
+It discovers all resources in a GCP project, maps externally exposed services, identifies privilege escalation opportunities, and runs 200+ security checks across 16 service specific scanners covering IAM, Compute, GKE, Cloud Run, Cloud Functions, Cloud SQL, BigQuery, Storage, Networking, KMS, Secrets, Pub Sub, Artifact Registry, Dataflow and Dataproc, Logging, and Security Command Center.
 
-- **Attack Surface Mapping** — Discovers all resources via Cloud Asset Inventory and identifies external exposure points (public IPs, open firewall rules, unauthenticated endpoints)
-- **Attack Path Analysis** — Maps resources → service accounts → IAM permissions to find privilege escalation chains
-- **200+ Security Checks** — Covers IAM, Compute, GKE, Cloud Run, Cloud Functions, Cloud SQL, BigQuery, Storage, Networking, KMS, Secrets, Pub/Sub, Artifact Registry, Dataflow/Dataproc, Logging, and SCC
-- **CIS Benchmark Alignment** — Tests reference GCP CIS Benchmark sections where applicable
-- **Multiple Output Formats** — Text, JSON, CSV, and self-contained HTML reports
-- **Visual Diagrams** — Mermaid and SVG attack surface diagrams with blast radius visualization
-- **Modular Design** — Run any scanner independently or all at once through the orchestrator
+Each scanner can run independently or as part of a unified audit workflow, helping teams understand exposure, assess real risk, and prioritize what actually matters.
 
-## Prerequisites
+## Usage
 
-### Required
+### Screenshot
 
-- **Python 3.x**
-- **Google Cloud SDK** (`gcloud` CLI) — [Install Guide](https://cloud.google.com/sdk/docs/install)
+<!-- TODO: Add screenshot here -->
+<!-- ![GCPHound](docs/images/gcphound_screenshot.png) -->
 
-### Authentication
-
-The scripts rely entirely on `gcloud` CLI for GCP API calls. Configure authentication using one of:
-
-**Option 1: User Account (for local testing)**
-```bash
-gcloud auth login
-gcloud auth application-default login
-```
-
-**Option 2: Service Account (recommended for automation)**
-```bash
-gcloud auth activate-service-account --key-file=/path/to/sa-key.json
-```
-
-Use a service account with **Viewer** (`roles/viewer`) permissions at the project or organization level. This provides read-only access to all resources needed for security scanning.
-
-### Required Permissions
-
-The authenticated identity needs read access to the services being scanned:
-
-| Role | Scope | Purpose |
-|------|-------|---------|
-| `roles/viewer` | Project/Org | Read access to all resources |
-| `roles/iam.securityReviewer` | Project/Org | IAM policy inspection |
-| `roles/cloudasset.viewer` | Project/Org | Attack surface mapping |
-| `roles/securitycenter.findingsViewer` | Org only | SCC scanner (optional) |
-
-### Enable Required APIs
+### List Available Scanners
+The main gcp_audit script will list all scanners and run them all with the ability to export findings in json, html and csv
 
 ```bash
-gcloud services enable cloudasset.googleapis.com --project=<PROJECT_ID>
+python3 gcp_audit.py --list-scanners
 ```
+![script example run](https://files.catbox.moe/la8962.jpg)
 
-## Attack Surface Mapping
-
-`gcp_attack_surface.py` maps all resources in a GCP project using Cloud Asset Inventory, checks for external exposure, and optionally traces attack paths through service accounts and IAM permissions.
-
-### Usage
-
-```bash
-# Basic resource discovery and exposure check
-python3 gcp_attack_surface.py --project my-project-prod
-
-# Include attack path analysis (resource → SA → IAM permissions)
-python3 gcp_attack_surface.py --project my-project-prod --attack-paths
-
-# Output as JSON (for piping to other tools)
-python3 gcp_attack_surface.py --project my-project-prod --attack-paths --output json
-
-# Save JSON and render as HTML report
-python3 gcp_attack_surface.py --project my-project-prod --attack-paths --output json > scan.json
-python3 render_attack_surface.py --input scan.json --html report.html
-
-# Generate Mermaid diagram from scan results
-python3 scan_to_mermaid.py --input scan.json --output attack_surface.mmd
-
-# Generate Mermaid as self-contained HTML
-python3 scan_to_mermaid.py --input scan.json --html
+## Output of gcp_audit
+```python
+python3 gcp_audit.py --project mytest-project
 ```
-
-### Sample Output (text)
-
-```text
-  ╔══════════════════════════════════════════════════════════════════════╗
-  ║          GCP ATTACK SURFACE MAPPER — my-project-prod               ║
-  ╚══════════════════════════════════════════════════════════════════════╝
-
-	[1/3] Fetching resource inventory via Cloud Asset API...
-
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │  RESOURCE INVENTORY                                                │
-  ├───────────────────────────┬───────┬──────────────────────────────────┤
-  │ Category                  │ Count │ Resources                        │
-  ├───────────────────────────┼───────┼──────────────────────────────────┤
-  │ VM Instances              │     3 │ web-server-01, api-server-01,    │
-  │                           │       │ worker-node-01                   │
-  │ GKE Clusters              │     1 │ prod-cluster                     │
-  │ Cloud SQL Databases       │     2 │ main-db, analytics-db            │
-  │ Cloud Storage Buckets     │     5 │ app-assets, logs-archive,        │
-  │                           │       │ data-exports, backups, configs   │
-  │ Cloud Run Services        │     2 │ auth-service, webhook-handler    │
-  │ Cloud Functions           │     3 │ process-upload, send-email,      │
-  │                           │       │ daily-cleanup                    │
-  │ Service Accounts          │     8 │ compute-sa, gke-sa, deploy-sa... │
-  └───────────────────────────┴───────┴──────────────────────────────────┘
-
-	[2/3] Checking external exposure points...
-
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │  EXPOSURE POINTS (8 found)                                         │
-  ├──────┬──────────┬──────────────────────────┬────────────────────────┤
-  │  #   │ Risk     │ Resource                 │ Detail                 │
-  ├──────┼──────────┼──────────────────────────┼────────────────────────┤
-  │  1   │ CRITICAL │ Firewall: allow-all-web  │ 0.0.0.0/0 → tcp:80,443│
-  │  2   │ HIGH     │ VM: web-server-01        │ External IP 34.1.2.3  │
-  │  3   │ HIGH     │ Cloud SQL: main-db       │ Public IP 35.4.5.6    │
-  │  4   │ MEDIUM   │ Cloud Run: auth-service  │ Unauthenticated       │
-  │  5   │ MEDIUM   │ GKE: prod-cluster        │ Public endpoint       │
-  └──────┴──────────┴──────────────────────────┴────────────────────────┘
-
-	[3/3] Mapping attack paths (resource → SA → IAM)...
-
-  ATTACK PATH: web-server-01
-    → SA: compute-sa@my-project-prod.iam.gserviceaccount.com
-      ⚠ roles/editor (Project editor — near-full access)
-      ⚠ roles/storage.admin (Read/write/delete ALL buckets)
-```
-
-### Sample Output (JSON)
-
-```json
-{
-  "project": "my-project-prod",
-  "scan_time": "2025-01-15T14:30:00",
-  "summary": {
-    "total_resources": 47,
-    "active_services": 12,
-    "exposure_points": 8,
-    "high_exposures": 3,
-    "critical_exposures": 1,
-    "exposed_with_priv_esc": 2
-  },
-  "exposure": [
-    {
-      "resource": "Firewall: allow-all-web",
-      "detail": "Allows 0.0.0.0/0 → tcp:80,443",
-      "risk": "CRITICAL"
-    },
-    {
-      "resource": "VM: web-server-01 (us-central1-a)",
-      "detail": "External IP 34.1.2.3",
-      "risk": "HIGH"
-    }
-  ],
-  "attack_paths": [
-    {
-      "resource_type": "VM Instance",
-      "resource_name": "web-server-01",
-      "sa_email": "compute-sa@my-project-prod.iam.gserviceaccount.com",
-      "exposure": "External IP 34.1.2.3",
-      "dangerous_roles": [
-        {"role": "roles/editor", "reason": "Project editor — near-full access"}
-      ],
-      "broad_roles": [
-        {"role": "roles/storage.admin", "reason": "Read/write/delete ALL buckets"}
-      ]
-    }
-  ]
-}
-```
-
-### Visualization
-
-- **`scan_to_mermaid.py`** — Converts scan JSON into a Mermaid diagram showing entry points, service account pivot chains, and blast radius to data assets. Supports `--html` for a self-contained viewer.
-- **`render_attack_surface.py`** — Generates a self-contained HTML report and/or SVG graph from scan JSON. Can read from a file (`--input`) or piped stdin.
-
-## GCP Audit Scanner
-
-`gcp_audit.py` is the central orchestrator that runs all 16 security scanners against a GCP project and produces consolidated reports.
-
-### Usage
+![output 1](https://files.catbox.moe/lbaglw.jpg)
+![output 2](https://files.catbox.moe/rn8zm3.jpg)
+### Run a Full Audit
 
 ```bash
 # Full audit of a project
@@ -202,226 +49,456 @@ python3 gcp_audit.py --project my-project-prod --exclude scc,pubsub
 # Custom output directory
 python3 gcp_audit.py --project my-project-prod --output-dir ./my-audit
 
-# List all available scanners
-python3 gcp_audit.py --list-scanners
+# Run scanners in parallel
+python3 gcp_audit.py --project my-project-prod --parallel
 
 # Skip optional outputs
 python3 gcp_audit.py --project my-project-prod --skip-html --skip-json
 ```
 
-### Sample Output
 
-```text
-  ╔══════════════════════════════════════════════════════════════════════╗
-  ║                                                                    ║
-  ║              GCP SECURITY AUDIT TOOL v1.0.0                        ║
-  ║                                                                    ║
-  ║   Comprehensive security assessment across all GCP services        ║
-  ║   200 security checks • 16 scanners • CIS Benchmark aligned       ║
-  ║                                                                    ║
-  ╚══════════════════════════════════════════════════════════════════════╝
 
-  Project: my-project-prod
-  Started: 2025-01-15 14:30:00
+### Run Individual Scanners
 
-  [1/16] IAM Security ..................................... 5 findings
-  [2/16] Compute Engine Security .......................... 3 findings
-  [3/16] Cloud Storage Security ........................... 7 findings
-  [4/16] Cloud SQL Security ............................... 4 findings
-  [5/16] Network Security ................................. 6 findings
-  [6/16] GKE Security ..................................... 8 findings
-  [7/16] KMS Security ..................................... 2 findings
-  [8/16] Cloud Functions Security ......................... 3 findings
-  [9/16] Cloud Run Security ............................... 1 finding
-  [10/16] BigQuery Security ............................... 2 findings
-  [11/16] Logging & Monitoring Security ................... 4 findings
-  [12/16] Pub/Sub Security ................................ 1 finding
-  [13/16] Artifact Registry Security ...................... 2 findings
-  [14/16] Dataflow & Dataproc Security .................... 0 findings
-  [15/16] Secret Manager Security ......................... 3 findings
-  [16/16] Security Command Center ......................... SKIPPED (no org)
-
-  ══════════════════════════════════════════════════════════════════════
-  SUMMARY
-  ══════════════════════════════════════════════════════════════════════
-
-  Total Findings: 51
-    CRITICAL:  8
-    HIGH:     22
-    MEDIUM:   17
-    LOW:       4
-
-  Output Directory: ./audit_results/2025-01-15_143000/
-    - iam.csv, compute.csv, ... (individual scanner CSVs)
-    - allFindings.csv (merged superset)
-    - audit_report.json
-    - audit_report.html
-```
-
-**Completion Summary:**
-
-![GCP Audit Completion](docs/images/gcp_audit_complete.jpg)
-
-### Output Structure
-
-The orchestrator creates a timestamped directory containing:
-- **Individual CSVs** — One per scanner (e.g., `iam.csv`, `network.csv`)
-- **`allFindings.csv`** — Merged superset of all findings
-- **`audit_report.json`** — Full structured JSON report
-- **`audit_report.html`** — Self-contained HTML report with severity charts
-
-## Individual Security Scanners
-
-Each scanner can be run independently with its own CLI. All scanners share common flags:
-
-```bash
-# Common flags for all scanners
---project PROJECT_ID    # Specific GCP project to scan (omit to scan all accessible projects)
---test TEST_NAME        # Run a specific test only
---list-tests            # List all available tests in the scanner
---output text|json      # Output format (default: text)
---csv FILENAME          # Save results to a CSV file
-```
-
-### Scanners
-
-| Scanner | Script | Tests | Description |
-|---------|--------|-------|-------------|
-| IAM Security | `iam_security.py` | 13 | Service accounts, IAM bindings, delegation, separation of duties |
-| Network Security | `network_security.py` | 12 | Firewall rules, VPCs, load balancers, TLS, Cloud Armor |
-| Compute Engine | `compute_engine_security.py` | 10 | VM instances, disks, snapshots, serial ports, OS login |
-| GKE Security | `gke_security.py` | 21 | Clusters, node pools, RBAC, network policies, workload identity |
-| Cloud Run | `cloud_run_security.py` | 15 | Services, revisions, ingress, VPC connectors, auth |
-| Cloud Storage | `cloud_storage_security.py` | 14 | Buckets, ACLs, encryption, versioning, retention, logging |
-| Cloud SQL | `cloud_sql_security.py` | 17 | Database instances, SSL, backups, public IPs, flags |
-| BigQuery | `bigquery_security.py` | 11 | Datasets, tables, encryption, access controls, audit |
-| Cloud Functions | `cloud_functions_security.py` | 17 | Functions, triggers, networking, secrets, service accounts |
-| Pub/Sub | `pubsub_security.py` | 10 | Topics, subscriptions, encryption, IAM, dead letters |
-| KMS | `kms_security.py` | 9 | Key rings, crypto keys, rotation, IAM, HSM |
-| Secret Manager | `secret_manager_security.py` | 10 | Secrets, versions, rotation, replication, CMEK |
-| Artifact Registry | `artifact_registry_security.py` | 14 | Repositories, images, vulnerability scanning, IAM |
-| Dataflow & Dataproc | `dataflow_dataproc_security.py` | 18 | Jobs, clusters, encryption, networking, service accounts |
-| Logging & Monitoring | `logging_monitoring_security.py` | 10 | Log sinks, metrics, alerts, audit logs, retention |
-| Security Command Center | `scc_security.py` | 10 | Critical findings, vulnerabilities, threats, attack paths |
-
-### Examples
+Each scanner can also be run independently with its own CLI:
 
 ```bash
 # Run IAM scanner on a specific project
-python3 iam_security.py --project my-project-prod
-
-# Run a specific test
-python3 network_security.py --project my-project-prod --test firewall_ssh_open
+python3 scanners/iam_security.py --project my-project-prod
 
 # List available tests in a scanner
-python3 cloud_storage_security.py --list-tests
+python3 scanners/cloud_storage_security.py --list-tests
 
 # Get JSON output
-python3 iam_security.py --project my-project-prod --output json
+python3 scanners/iam_security.py --project my-project-prod --output json
 
 # Save results to CSV
-python3 network_security.py --project my-project-prod --csv network_findings.csv
-
-# Scan all accessible projects (omit --project)
-python3 compute_engine_security.py
+python3 scanners/network_security.py --project my-project-prod --csv network_findings.csv
 ```
 
-### Sample Scanner Output
+### Attack Surface Mapping
 
-```text
-======================================================================
-GCP NETWORK SECURITY SCANNER
-Scan Started: 2025-01-15 14:30:00
-======================================================================
+`tools/gcp_attack_surface.py` maps all resources in a GCP project using Cloud Asset Inventory, checks for external exposure, and optionally traces attack paths through service accounts and IAM permissions. This uses the Resource Manager API so that should be enabled in your project. Will work on releasing a version without requiring resource API but that is resource intensive
 
-TESTS TO BE EXECUTED:
-----------------------------------------------------------------------
-  [NET-001] Firewall Allow All Traffic
-           Severity: CRITICAL | CIS: 3.6
-           Check for firewall rules allowing all traffic from 0.0.0.0/0
+```bash
+# Basic resource discovery and exposure check
+python3 tools/gcp_attack_surface.py --project my-project-prod
 
-  [NET-002] SSH Open to Internet
-           Severity: HIGH | CIS: 3.7
-           Check for firewall rules allowing SSH (22) from 0.0.0.0/0
-  ...
-----------------------------------------------------------------------
+# Include attack path analysis (resource → SA → IAM permissions)
+python3 tools/gcp_attack_surface.py --project my-project-prod --attack-paths
 
-======================================================================
-PROJECT: my-project-prod
-======================================================================
-  Found 24 firewall rule(s)
+# Output as JSON (for piping to other tools)
+python3 tools/gcp_attack_surface.py --project my-project-prod --attack-paths --output json
 
-    [NET-001] Running: Firewall Allow All Traffic...
-      PASS: No issues found
+# Save JSON and render as HTML report
+python3 tools/gcp_attack_surface.py --project my-project-prod --attack-paths --output json > scan.json
+python3 tools/render_attack_surface.py --input scan.json --html report.html
 
-    [NET-002] Running: SSH Open to Internet...
-      FAIL: 2 finding(s)
-        - allow-ssh-all: SSH (port 22) exposed to internet on default - targets: all
-        - dev-ssh-rule: SSH (port 22) exposed to internet on dev-vpc - targets: ['dev-servers']
+# Generate Mermaid diagram from scan results
+python3 tools/scan_to_mermaid.py --input scan.json --output attack_surface.mmd
 
-    [NET-004] Running: Database Ports Open to Internet...
-      FAIL: 1 finding(s)
-        - allow-db-ports: Database ports exposed to internet: MySQL:3306, PostgreSQL:5432
+# Generate Mermaid as self-contained HTML
+python3 tools/scan_to_mermaid.py --input scan.json --html
+```
 
-======================================================================
-SCAN SUMMARY
-======================================================================
+This screenshot shows what happens if a SA or any other account is is compromised. It maps the blast radius
 
-Total Findings: 5
-Projects Scanned: 1
+python3 tools/gcp_attack_surface.py --project my-project-prod --attack-paths
+![blast_output1](https://files.catbox.moe/gw2cnv.jpg)
 
-  [NET-002] SSH Open to Internet: 2 finding(s) [HIGH]
-  [NET-004] Database Ports Open to Internet: 1 finding(s) [CRITICAL]
-  [NET-009] Backend Without Cloud Armor: 2 finding(s) [MEDIUM]
+This screenshot shows Attack Paths mapping exposed services to lateral movement
+![blast_output2](https://files.catbox.moe/tup1a0.jpg)
+
+
+
+
+## Prerequisites
+
+### Google Cloud SDK
+
+GCPHound relies entirely on the `gcloud` CLI for all GCP API calls. Install it first:
+
+- **Install Guide:** [https://cloud.google.com/sdk/docs/install](https://cloud.google.com/sdk/docs/install)
+
+### Python Dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### Authentication
+
+Configure `gcloud` authentication using one of:
+
+**Option 1: User Account (for local testing)**
+```bash
+gcloud auth login
+gcloud auth application-default login
+```
+
+**Option 2: Service Account (recommended for automation)**
+```bash
+gcloud auth activate-service-account --key-file=/path/to/sa-key.json
+```
+
+Use a service account with **Viewer** (`roles/viewer`) permissions at the project or organization level. This provides read-only access to all resources needed for security scanning.
+
+### Required Permissions
+
+| Role | Scope | Purpose |
+|------|-------|---------|
+| `roles/viewer` | Project/Org | Read access to all resources |
+| `roles/iam.securityReviewer` | Project/Org | IAM policy inspection |
+| `roles/cloudasset.viewer` | Project/Org | Attack surface mapping |
+| `roles/securitycenter.findingsViewer` | Org only | SCC scanner (optional) |
+
+### Enable Required APIs
+
+```bash
+gcloud services enable cloudasset.googleapis.com --project=<PROJECT_ID>
+```
+
+## Security Checks
+
+### IAM Security — `scanners/iam_security.py` (13 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| IAM-001 | Service Account Admin Privileges | HIGH |
+| IAM-002 | User-Managed SA Keys | HIGH |
+| IAM-003 | Domain-Wide Delegation Enabled | CRITICAL |
+| IAM-004 | Separation of Duties Violation | HIGH |
+| IAM-005 | SA Token Creator Permissions | HIGH |
+| IAM-006 | External Users with Access | MEDIUM |
+| IAM-007 | Default Service Account Usage | HIGH |
+| IAM-008 | Public IAM Bindings | CRITICAL |
+| IAM-009 | KMS Admin Separation Violation | HIGH |
+| IAM-010 | Cross-Project SA Access | MEDIUM |
+| IAM-011 | SA Token Creator on Self | HIGH |
+| IAM-012 | Organization-Level Admin Bindings | CRITICAL |
+| IAM-013 | Workload Identity High Privilege | HIGH |
+
+### Compute Engine Security — `scanners/compute_engine_security.py` (10 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| CE-001 | VM Public IP Check | MEDIUM |
+| CE-002 | VM Default Service Account | HIGH |
+| CE-003 | VM Serial Port Access | MEDIUM |
+| CE-004 | VM OS Login Disabled | MEDIUM |
+| CE-005 | VM Shielded VM Disabled | MEDIUM |
+| CE-006 | VM IP Forwarding Enabled | LOW |
+| CE-007 | Disk CMEK Encryption | MEDIUM |
+| CE-008 | Snapshot Encryption | MEDIUM |
+| CE-009 | Project-Wide SSH Keys | MEDIUM |
+| CE-010 | Confidential Computing | LOW |
+
+### Cloud Storage Security — `scanners/cloud_storage_security.py` (14 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| GCS-001 | Bucket Public Access | CRITICAL |
+| GCS-002 | Uniform Bucket Access | MEDIUM |
+| GCS-003 | Bucket Logging | MEDIUM |
+| GCS-004 | Bucket CMEK Encryption | MEDIUM |
+| GCS-005 | Bucket CORS Policy | MEDIUM |
+| GCS-006 | Public Access Prevention | HIGH |
+| GCS-007 | VPC-SC Protection Missing | HIGH |
+| GCS-008 | Overly Permissive IAM | HIGH |
+| GCS-009 | Cross-Project Access | MEDIUM |
+| GCS-010 | Default Service Account Access | HIGH |
+| GCS-011 | Legacy ACL Permissions | MEDIUM |
+| GCS-012 | Public Objects in Bucket | HIGH |
+| GCS-013 | Sensitive Files Exposed | HIGH |
+| GCS-014 | Requester Pays Disabled | MEDIUM |
+
+### Cloud SQL Security — `scanners/cloud_sql_security.py` (17 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| SQL-001 | Instance Public IP | HIGH |
+| SQL-002 | SSL Not Required | HIGH |
+| SQL-003 | Authorized Networks | CRITICAL |
+| SQL-004 | Automated Backups | MEDIUM |
+| SQL-005 | Binary Logging (MySQL) | MEDIUM |
+| SQL-006 | Contained Database Auth (SQL Server) | MEDIUM |
+| SQL-007 | Cross DB Ownership Chaining (SQL Server) | MEDIUM |
+| SQL-008 | IAM Database Authentication Disabled | HIGH |
+| SQL-009 | Database Audit Logging Disabled | MEDIUM |
+| SQL-010 | local_infile Enabled (MySQL) | HIGH |
+| SQL-011 | log_connections Disabled (PostgreSQL) | MEDIUM |
+| SQL-012 | log_disconnections Disabled (PostgreSQL) | MEDIUM |
+| SQL-013 | VPC-SC Protection Missing | HIGH |
+| SQL-014 | Private IP Not Configured | MEDIUM |
+| SQL-015 | Backup Not CMEK Encrypted | MEDIUM |
+| SQL-016 | Password Policy Weak (SQL Server) | MEDIUM |
+| SQL-017 | External Scripts Enabled (SQL Server) | HIGH |
+
+### Network Security — `scanners/network_security.py` (12 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| NET-001 | Firewall Allow All Traffic | CRITICAL |
+| NET-002 | SSH Open to Internet | HIGH |
+| NET-003 | RDP Open to Internet | CRITICAL |
+| NET-004 | Database Ports Open to Internet | CRITICAL |
+| NET-005 | Admin/Management Ports Open | HIGH |
+| NET-006 | Weak TLS Configuration | HIGH |
+| NET-007 | HTTP Enabled on HTTPS Load Balancer | MEDIUM |
+| NET-008 | Backend Service Without IAP | MEDIUM |
+| NET-009 | Backend Without Cloud Armor | MEDIUM |
+| NET-010 | VPC Peering to External Projects | HIGH |
+| NET-011 | Unrestricted Egress to Internet | MEDIUM |
+| NET-012 | High Priority Allow Rules | MEDIUM |
+
+### GKE Security — `scanners/gke_security.py` (21 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| GKE-001 | Private Cluster Endpoint | HIGH |
+| GKE-002 | Legacy ABAC Enabled | HIGH |
+| GKE-003 | Network Policy Disabled | MEDIUM |
+| GKE-004 | Master Authorized Networks | HIGH |
+| GKE-005 | Pod Security Policy | HIGH |
+| GKE-006 | Workload Identity | HIGH |
+| GKE-007 | Shielded GKE Nodes | MEDIUM |
+| GKE-008 | Binary Authorization | HIGH |
+| GKE-009 | Cluster Logging | HIGH |
+| GKE-010 | Secrets Encryption | HIGH |
+| GKE-011 | Node Pool Default Service Account | HIGH |
+| GKE-012 | Metadata Concealment Disabled | HIGH |
+| GKE-013 | VPC Service Controls Missing | HIGH |
+| GKE-014 | Overly Permissive GKE IAM | HIGH |
+| GKE-015 | Private Nodes Disabled | HIGH |
+| GKE-016 | Non-COS Node Image | MEDIUM |
+| GKE-017 | Confidential GKE Nodes | MEDIUM |
+| GKE-018 | Client Certificate Authentication | MEDIUM |
+| GKE-019 | Inter-Node Encryption Disabled | HIGH |
+| GKE-020 | VPC-Native Routing Disabled | MEDIUM |
+| GKE-021 | Workload Vulnerability Scanning Disabled | HIGH |
+
+### KMS Security — `scanners/kms_security.py` (9 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| KMS-001 | Key Public Access | CRITICAL |
+| KMS-002 | Weak Key Algorithm | MEDIUM |
+| KMS-003 | Admin/Encrypter Role Separation | HIGH |
+| KMS-004 | Overly Permissive Decrypter Access | HIGH |
+| KMS-005 | Cross-Project Key Access | MEDIUM |
+| KMS-006 | Asymmetric Signing Key Public Access | HIGH |
+| KMS-007 | Imported Key Material | MEDIUM |
+| KMS-008 | VPC Service Controls Missing | HIGH |
+| KMS-009 | Key Destruction Not Protected | MEDIUM |
+
+### Cloud Functions Security — `scanners/cloud_functions_security.py` (17 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| CF-001 | Function Public Access | HIGH |
+| CF-002 | HTTPS Only Trigger | HIGH |
+| CF-003 | Ingress All Traffic | MEDIUM |
+| CF-004 | Default Service Account | HIGH |
+| CF-005 | Secrets in Environment | HIGH |
+| CF-006 | VPC Connector | MEDIUM |
+| CF-007 | Admin Permissions | HIGH |
+| CF-008 | Deprecated Runtime | MEDIUM |
+| CF-009 | Function Audit Logging | MEDIUM |
+| CF-010 | CMEK Encryption Missing | MEDIUM |
+| CF-011 | VPC-SC Protection Missing | HIGH |
+| CF-012 | Cross-Project Invocation | MEDIUM |
+| CF-013 | Egress Settings Unrestricted | HIGH |
+| CF-014 | Build Service Account Overprivileged | HIGH |
+| CF-015 | Secret Manager Not Used | MEDIUM |
+| CF-016 | Gen1 Function (Legacy) | MEDIUM |
+| CF-017 | Source Repository Public | CRITICAL |
+
+### Cloud Run Security — `scanners/cloud_run_security.py` (15 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| RUN-001 | Service Public Access | MEDIUM |
+| RUN-002 | Ingress All Traffic | MEDIUM |
+| RUN-003 | VPC Connector Missing | MEDIUM |
+| RUN-004 | Default Service Account | HIGH |
+| RUN-005 | CMEK Encryption | MEDIUM |
+| RUN-006 | Binary Authorization | HIGH |
+| RUN-007 | Secrets in Environment | HIGH |
+| RUN-008 | Audit Logging Disabled | MEDIUM |
+| RUN-009 | VPC-SC Protection Missing | HIGH |
+| RUN-010 | Egress Settings Unrestricted | HIGH |
+| RUN-011 | Admin Permissions Granted | HIGH |
+| RUN-012 | Container Image Vulnerabilities | HIGH |
+| RUN-013 | Secret Manager Not Used | MEDIUM |
+| RUN-014 | Cloud SQL Connection Insecure | MEDIUM |
+| RUN-015 | Cross-Project Invoker Access | MEDIUM |
+
+### BigQuery Security — `scanners/bigquery_security.py` (11 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| BQ-001 | Dataset Public Access | CRITICAL |
+| BQ-002 | Dataset CMEK Encryption | MEDIUM |
+| BQ-003 | Authorized Views Review | MEDIUM |
+| BQ-004 | Routine Public Access | HIGH |
+| BQ-005 | Overly Permissive IAM Bindings | HIGH |
+| BQ-006 | Cross-Project Dataset Access | MEDIUM |
+| BQ-007 | Default Service Account Access | HIGH |
+| BQ-008 | Audit Logging Disabled | MEDIUM |
+| BQ-009 | VPC Service Controls Missing | HIGH |
+| BQ-010 | External Tables Security | MEDIUM |
+| BQ-011 | Column-Level Security Missing | MEDIUM |
+
+### Logging & Monitoring Security — `scanners/logging_monitoring_security.py` (10 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| LOG-001 | Admin Activity Log Exemptions | HIGH |
+| LOG-002 | Data Access Log Exemptions | HIGH |
+| LOG-003 | Log Exclusion Filters | HIGH |
+| LOG-004 | Log Bucket Public Access | CRITICAL |
+| LOG-005 | VPC Flow Logs Disabled | MEDIUM |
+| LOG-006 | DNS Logging Disabled | MEDIUM |
+| LOG-007 | Log Bucket Not Locked | HIGH |
+| LOG-008 | Sink to External Project | HIGH |
+| LOG-009 | Log Router IAM Overly Permissive | MEDIUM |
+| LOG-010 | Data Access Logs Not Enabled | MEDIUM |
+
+### Pub/Sub Security — `scanners/pubsub_security.py` (10 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| PS-001 | Topic Public Access | CRITICAL |
+| PS-002 | Subscription Public Access | CRITICAL |
+| PS-003 | Push Subscription No Authentication | HIGH |
+| PS-004 | Push Endpoint Using HTTP | HIGH |
+| PS-005 | Topic Cross-Project Access | HIGH |
+| PS-006 | Subscription Cross-Project Access | HIGH |
+| PS-007 | Push Endpoint External Domain | HIGH |
+| PS-008 | Topic Overly Permissive IAM | HIGH |
+| PS-009 | Subscription No Expiration | MEDIUM |
+| PS-010 | BigQuery Subscription Unrestricted | MEDIUM |
+
+### Artifact Registry Security — `scanners/artifact_registry_security.py` (14 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| AR-001 | Repository Public Access | HIGH |
+| AR-002 | Vulnerability Scanning | HIGH |
+| AR-003 | CMEK Encryption | MEDIUM |
+| AR-004 | Immutable Tags | MEDIUM |
+| AR-005 | Cleanup Policies | LOW |
+| AR-006 | Repository Labels | LOW |
+| AR-007 | Broad Writer Access | MEDIUM |
+| AR-008 | Virtual Repository Config | LOW |
+| AR-009 | Remote Repository Public Upstream | HIGH |
+| AR-010 | Service Account Admin Access | HIGH |
+| AR-011 | Cross-Project Access | MEDIUM |
+| AR-012 | Images with Critical Vulnerabilities | CRITICAL |
+| AR-013 | Audit Logging Disabled | MEDIUM |
+| AR-014 | VPC Service Controls Missing | HIGH |
+
+### Dataflow & Dataproc Security — `scanners/dataflow_dataproc_security.py` (18 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| DF-001 | Dataflow Public IP | MEDIUM |
+| DF-002 | Dataflow Default Service Account | HIGH |
+| DF-003 | Dataflow CMEK Encryption | MEDIUM |
+| DF-004 | Dataflow VPC Network | MEDIUM |
+| DF-005 | Dataflow VPC Service Controls | HIGH |
+| DF-006 | Dataflow Overly Permissive IAM | HIGH |
+| DF-007 | Dataflow Streaming Without Drain Protection | MEDIUM |
+| DP-001 | Dataproc Public IP | HIGH |
+| DP-002 | Dataproc Default Service Account | HIGH |
+| DP-003 | Dataproc CMEK Encryption | MEDIUM |
+| DP-004 | Dataproc Shielded VM | MEDIUM |
+| DP-005 | Dataproc Secure Boot | MEDIUM |
+| DP-006 | Dataproc Kerberos | HIGH |
+| DP-007 | Dataproc Component Gateway Enabled | MEDIUM |
+| DP-008 | Dataproc OS Login Disabled | MEDIUM |
+| DP-009 | Dataproc Staging Bucket Public | HIGH |
+| DP-010 | Dataproc Personal Auth Mode | MEDIUM |
+| DP-011 | Dataproc VPC Service Controls | HIGH |
+
+### Secret Manager Security — `scanners/secret_manager_security.py` (10 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| SM-001 | Secret Public Access | CRITICAL |
+| SM-002 | Broad Secret Access | HIGH |
+| SM-003 | External Project Access | HIGH |
+| SM-004 | Default Service Account Access | HIGH |
+| SM-005 | Editor/Owner Secret Access | MEDIUM |
+| SM-006 | Public Secret Management | CRITICAL |
+| SM-007 | Combined Accessor and Manager | HIGH |
+| SM-008 | Latest Version Alias Accessible | MEDIUM |
+| SM-009 | Secret Access Without Conditions | MEDIUM |
+| SM-010 | SA Key with Secret Access | HIGH |
+
+### Security Command Center — `scanners/scc_security.py` (10 checks)
+
+| ID | Check | Severity |
+|----|-------|----------|
+| SCC-001 | Active Critical Findings | CRITICAL |
+| SCC-002 | Active High Findings | HIGH |
+| SCC-003 | Active Vulnerability Findings | CRITICAL |
+| SCC-004 | Public Resource Exposure | CRITICAL |
+| SCC-005 | IAM Misconfiguration Findings | HIGH |
+| SCC-006 | Cryptomining and Malware Findings | CRITICAL |
+| SCC-007 | Data Exfiltration Findings | CRITICAL |
+| SCC-008 | Service Account Key Findings | CRITICAL |
+| SCC-009 | Network Security Findings | HIGH |
+| SCC-010 | Attack Path Findings | HIGH |
+
+## Output Formats
+
+GCPHound supports multiple output formats across all scanners:
+
+| Format | Flag | Description |
+|--------|------|-------------|
+| **Text** | `--output text` (default) | Human-readable terminal output with color-coded severity |
+| **JSON** | `--output json` | Structured JSON for programmatic consumption and piping to other tools |
+| **CSV** | `--csv <file>` | Tabular format with columns: `scan_time`, `test_id`, `test_name`, `severity`, `cis_benchmark`, `project`, `resource`, `issue`, `risk_reason` |
+
+The audit orchestrator (`gcp_audit.py`) additionally generates:
+- **Individual CSVs** — One per scanner (e.g., `iam.csv`, `network.csv`)
+- **Merged CSV** (`allFindings.csv`) — All scanner results in a single file
+- **JSON Report** (`audit_report.json`) — Full structured JSON report
+- **HTML Report** (`audit_report.html`) — Self-contained HTML with severity breakdown and findings table
+
+### Working with `scan.json`
+
+The attack surface mapper's JSON output (`scan.json`) is a structured data file you can use however you want — pipe it into other tools, parse it with `jq`, load it into a SIEM, or feed it to the included visualization helpers:
+
+```bash
+# Save scan results to JSON
+python3 tools/gcp_attack_surface.py --project my-project-prod --attack-paths --output json > scan.json
+
+# Render as self-contained HTML report
+python3 tools/render_attack_surface.py --input scan.json --html report.html
+
+# Render as SVG graph
+python3 tools/render_attack_surface.py --input scan.json --svg graph.svg
+
+# Generate Mermaid diagram
+python3 tools/scan_to_mermaid.py --input scan.json --output attack_surface.mmd
+
+# Generate Mermaid as self-contained HTML viewer
+python3 tools/scan_to_mermaid.py --input scan.json --html
+
+# Parse with jq
+cat scan.json | jq '.exposure[] | select(.risk == "CRITICAL")'
+
+# Pipe directly from the mapper
+python3 tools/gcp_attack_surface.py --project my-project-prod --attack-paths --output json \
+  | python3 tools/render_attack_surface.py --html report.html
 ```
 
 ## Helper Scripts
 
 | Script | Description | Usage |
 |--------|-------------|-------|
-| `summarize_findings.py` | Aggregates CSV findings and prints a summary by severity, category, and top issues | `python3 summarize_findings.py --dir ./audit_results/2025-01-15_143000` |
-| `scan_to_mermaid.py` | Converts attack surface JSON to a Mermaid diagram showing entry points, SA pivots, and blast radius | `python3 scan_to_mermaid.py --input scan.json --output diagram.mmd` |
-| `render_attack_surface.py` | Renders attack surface JSON as a self-contained HTML report and/or SVG graph | `python3 render_attack_surface.py --input scan.json --html report.html --svg graph.svg` |
-
-```bash
-# Summarize findings from CSV directory
-python3 summarize_findings.py --dir findings/
-python3 summarize_findings.py --dir findings/ --json
-
-# Generate Mermaid diagram
-python3 scan_to_mermaid.py --input scan.json --output attack_surface.mmd
-python3 scan_to_mermaid.py --input scan.json --html
-
-# Render HTML/SVG from scan data
-python3 render_attack_surface.py --input scan.json --html report.html
-python3 render_attack_surface.py --input scan.json --svg graph.svg
-python3 render_attack_surface.py --input scan.json --html report.html --svg graph.svg
-
-# Pipe directly from attack surface mapper
-python3 gcp_attack_surface.py --project my-project-prod --attack-paths --output json \
-  | python3 render_attack_surface.py --html report.html
-```
-
-## Output Formats
-
-GCPHound supports three output formats across all scanners:
-
-| Format | Flag | Description |
-|--------|------|-------------|
-| **Text** | `--output text` (default) | Human-readable terminal output with color-coded severity |
-| **JSON** | `--output json` | Structured JSON for programmatic consumption and piping to other tools |
-| **CSV** | `--csv <file>` | Tabular format with columns: scan_time, test_id, test_name, severity, cis_benchmark, project, resource, issue, risk_reason |
-
-The audit orchestrator (`gcp_audit.py`) additionally generates:
-- **Merged CSV** (`allFindings.csv`) — All scanner results in a single file
-- **HTML Report** (`audit_report.html`) — Self-contained HTML with severity breakdown and findings table
-
-## Report Generation
-
-The `report-gen/` directory contains tools for loading findings into BigQuery and building Looker dashboards:
-
-- `load_findings_to_bigquery.py` — Loads CSV findings into a BigQuery table
-- `bigquery_schema.sql` — Schema definition for the findings table
-- `looker_queries.sql` — Pre-built Looker queries for security dashboards
-- `app.py` — Web application for viewing reports
-- `requirements.txt` — Python dependencies for the report generation tools
+| `tools/summarize_findings.py` | Aggregates CSV findings and prints a summary by severity, category, and top issues | `python3 tools/summarize_findings.py --dir ./audit_results/` |
+| `tools/scan_to_mermaid.py` | Converts attack surface JSON to a Mermaid diagram showing entry points, SA pivots, and blast radius | `python3 tools/scan_to_mermaid.py --input scan.json --output diagram.mmd` |
+| `tools/render_attack_surface.py` | Renders attack surface JSON as a self-contained HTML report and/or SVG graph | `python3 tools/render_attack_surface.py --input scan.json --html report.html` |
