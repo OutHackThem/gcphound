@@ -4,6 +4,8 @@ import argparse
 import csv
 import json
 import subprocess
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -182,6 +184,46 @@ def runCmdJson(cmdArgs, expect="list", timeout=60, errors=None, label=""):
 	return parsed
 
 
+def runCmdJsonWithSpinner(cmdArgs, expect="list", timeout=60, errors=None, label="", showProgress=True):
+	defaultValue = [] if expect == "list" else {}
+	result = {"data": defaultValue}
+	isTty = sys.stdout.isatty()
+	start = time.time()
+
+	def worker():
+		result["data"] = runCmdJson(
+			cmdArgs,
+			expect=expect,
+			timeout=timeout,
+			errors=errors,
+			label=label,
+		)
+
+	thread = threading.Thread(target=worker, daemon=True)
+	thread.start()
+
+	if showProgress and isTty:
+		frames = ["|", "/", "-", "\\"]
+		frameIndex = 0
+		while thread.is_alive():
+			elapsed = time.time() - start
+			print(f"\r      {label} ... {frames[frameIndex % len(frames)]} {elapsed:.1f}s", end="", flush=True)
+			frameIndex += 1
+			thread.join(0.1)
+		thread.join()
+		elapsed = time.time() - start
+		print(f"\r      {label} done in {elapsed:.1f}s{' ' * 24}")
+	else:
+		if showProgress:
+			print(f"      {label} started")
+		thread.join()
+		if showProgress:
+			elapsed = time.time() - start
+			print(f"      {label} done in {elapsed:.1f}s")
+
+	return result["data"]
+
+
 # Print script banner
 def printBanner():
 	print("=" * 70)
@@ -222,30 +264,36 @@ def getTestDependencies(selectedTests):
 def collectCoreProjectData(ctx, neededDeps):
 	project = ctx["project"]
 	errors = ctx["errors"]
-
+	steps = []
 	if "iam_policy" in neededDeps:
-		ctx["iam_policy"] = runCmdJson(
-			["gcloud", "projects", "get-iam-policy", project, "--format=json"],
-			expect="dict",
-			errors=errors,
-			label="projects.get-iam-policy",
-		)
-
+		steps.append("iam_policy")
 	if "service_accounts" in neededDeps or "sa_keys" in neededDeps or "sa_details" in neededDeps or "sa_policies" in neededDeps:
-		ctx["service_accounts"] = runCmdJson(
-			["gcloud", "iam", "service-accounts", "list", f"--project={project}", "--format=json"],
-			expect="list",
-			errors=errors,
-			label="iam.service-accounts.list",
-		)
-
+		steps.append("service_accounts")
 	if "organizations" in neededDeps or "org_policies" in neededDeps:
-		ctx["organizations"] = runCmdJson(
-			["gcloud", "organizations", "list", "--format=json"],
-			expect="list",
-			errors=errors,
-			label="organizations.list",
-		)
+		steps.append("organizations")
+
+	for step in tqdm(steps, desc="    Core collection", unit="step", leave=False):
+		if step == "iam_policy":
+			ctx["iam_policy"] = runCmdJsonWithSpinner(
+				["gcloud", "projects", "get-iam-policy", project, "--format=json"],
+				expect="dict",
+				errors=errors,
+				label="projects.get-iam-policy",
+			)
+		elif step == "service_accounts":
+			ctx["service_accounts"] = runCmdJsonWithSpinner(
+				["gcloud", "iam", "service-accounts", "list", f"--project={project}", "--format=json"],
+				expect="list",
+				errors=errors,
+				label="iam.service-accounts.list",
+			)
+		elif step == "organizations":
+			ctx["organizations"] = runCmdJsonWithSpinner(
+				["gcloud", "organizations", "list", "--format=json"],
+				expect="list",
+				errors=errors,
+				label="organizations.list",
+			)
 
 
 def collectSaKeys(ctx, workers):

@@ -4,6 +4,8 @@ import argparse
 import csv
 import json
 import subprocess
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -191,6 +193,46 @@ def runCmdJson(cmdArgs, expect="list", timeout=60, errors=None, label=""):
 	return parsed
 
 
+def runCmdJsonWithSpinner(cmdArgs, expect="list", timeout=60, errors=None, label="", showProgress=True):
+	defaultValue = [] if expect == "list" else {}
+	result = {"data": defaultValue}
+	isTty = sys.stdout.isatty()
+	start = time.time()
+
+	def worker():
+		result["data"] = runCmdJson(
+			cmdArgs,
+			expect=expect,
+			timeout=timeout,
+			errors=errors,
+			label=label,
+		)
+
+	thread = threading.Thread(target=worker, daemon=True)
+	thread.start()
+
+	if showProgress and isTty:
+		frames = ["|", "/", "-", "\\"]
+		frameIndex = 0
+		while thread.is_alive():
+			elapsed = time.time() - start
+			print(f"\r      {label} ... {frames[frameIndex % len(frames)]} {elapsed:.1f}s", end="", flush=True)
+			frameIndex += 1
+			thread.join(0.1)
+		thread.join()
+		elapsed = time.time() - start
+		print(f"\r      {label} done in {elapsed:.1f}s{' ' * 24}")
+	else:
+		if showProgress:
+			print(f"      {label} started")
+		thread.join()
+		if showProgress:
+			elapsed = time.time() - start
+			print(f"      {label} done in {elapsed:.1f}s")
+
+	return result["data"]
+
+
 # Print script banner
 def printBanner():
 	print("=" * 70)
@@ -248,56 +290,62 @@ def getTestDependencies(selectedTests):
 def collectCoreProjectData(ctx, neededDeps):
 	errors = ctx["errors"]
 	project = ctx["project"]
-
-	ctx["repositories"] = runCmdJson(
-		["gcloud", "artifacts", "repositories", "list", f"--project={project}", "--format=json"],
-		expect="list",
-		errors=errors,
-		label="artifacts.repositories.list",
-	)
-	ctx["repo_meta"] = [parseRepo(project, repo) for repo in ctx["repositories"]]
-
+	steps = ["repositories"]
 	if "services" in neededDeps:
-		ctx["services"] = runCmdJson(
-			["gcloud", "services", "list", f"--project={project}", "--format=json"],
-			expect="list",
-			errors=errors,
-			label="services.list",
-		)
-
+		steps.append("services")
 	if "project_policy" in neededDeps:
-		ctx["project_policy"] = runCmdJson(
-			["gcloud", "projects", "get-iam-policy", project, "--format=json"],
-			expect="dict",
-			errors=errors,
-			label="projects.get-iam-policy",
-		)
-
+		steps.append("project_policy")
 	if "vpc" in neededDeps:
-		ctx["vpc_policies"] = runCmdJson(
-			["gcloud", "access-context-manager", "policies", "list", "--format=json"],
-			expect="list",
-			errors=errors,
-			label="acm.policies.list",
-		)
+		steps.append("vpc")
 
-		for policy in ctx["vpc_policies"]:
-			policyName = policy.get("name", "").split("/")[-1]
-			if not policyName:
-				continue
-			ctx["vpc_perimeters_by_policy"][policyName] = runCmdJson(
-				[
-					"gcloud",
-					"access-context-manager",
-					"perimeters",
-					"list",
-					f"--policy={policyName}",
-					"--format=json",
-				],
+	for step in tqdm(steps, desc="    Core collection", unit="step", leave=False):
+		if step == "repositories":
+			ctx["repositories"] = runCmdJsonWithSpinner(
+				["gcloud", "artifacts", "repositories", "list", f"--project={project}", "--format=json"],
 				expect="list",
 				errors=errors,
-				label=f"acm.perimeters.list.{policyName}",
+				label="artifacts.repositories.list",
 			)
+			ctx["repo_meta"] = [parseRepo(project, repo) for repo in ctx["repositories"]]
+		elif step == "services":
+			ctx["services"] = runCmdJsonWithSpinner(
+				["gcloud", "services", "list", f"--project={project}", "--format=json"],
+				expect="list",
+				errors=errors,
+				label="services.list",
+			)
+		elif step == "project_policy":
+			ctx["project_policy"] = runCmdJsonWithSpinner(
+				["gcloud", "projects", "get-iam-policy", project, "--format=json"],
+				expect="dict",
+				errors=errors,
+				label="projects.get-iam-policy",
+			)
+		elif step == "vpc":
+			ctx["vpc_policies"] = runCmdJsonWithSpinner(
+				["gcloud", "access-context-manager", "policies", "list", "--format=json"],
+				expect="list",
+				errors=errors,
+				label="acm.policies.list",
+			)
+
+			for policy in ctx["vpc_policies"]:
+				policyName = policy.get("name", "").split("/")[-1]
+				if not policyName:
+					continue
+				ctx["vpc_perimeters_by_policy"][policyName] = runCmdJsonWithSpinner(
+					[
+						"gcloud",
+						"access-context-manager",
+						"perimeters",
+						"list",
+						f"--policy={policyName}",
+						"--format=json",
+					],
+					expect="list",
+					errors=errors,
+					label=f"acm.perimeters.list.{policyName}",
+				)
 
 
 def collectRepoIam(ctx, workers):

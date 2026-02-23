@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
@@ -267,6 +268,28 @@ def getCategoryLabel(scannerKey):
 	return labels.get(scannerKey, scannerKey)
 
 
+# Keep scanner result list stable by selected scanner order
+def orderScannerResults(results, selectedScanners):
+	indexByKey = {key: idx for idx, key in enumerate(selectedScanners)}
+	return sorted(results, key=lambda item: indexByKey.get(item.get("key", ""), 10**6))
+
+
+# Print one scanner completion line
+def printScannerCompletion(result):
+	if result["status"] == "PASS":
+		print(f"         {Colors.GREEN}✓ PASS{Colors.RESET} — 0 findings ({result['duration']:.1f}s)")
+	elif result["status"] == "FINDINGS":
+		print(f"         {Colors.YELLOW}⚠ {result['findingsCount']} finding(s){Colors.RESET} ({result['duration']:.1f}s)")
+	elif result["status"] == "ERROR":
+		print(f"         {Colors.RED}✗ ERROR{Colors.RESET} — {result.get('error', 'Unknown error')}")
+		stderrText = (result.get("stderr") or "").strip()
+		if stderrText:
+			stderrTail = " | ".join(stderrText.split("\n")[-2:])
+			print(f"         {Colors.DIM}{stderrTail}{Colors.RESET}")
+	elif result["status"] == "SKIPPED":
+		print(f"         {Colors.DIM}⊘ SKIPPED{Colors.RESET} — {result.get('error', '')}")
+
+
 # Run a single scanner subprocess and return result dict
 def runScanner(scannerKey, projectId, orgId, outputDir, scriptDir):
 	info       = SCANNERS[scannerKey]
@@ -281,6 +304,10 @@ def runScanner(scannerKey, projectId, orgId, outputDir, scriptDir):
 		"csvPath":       csvPath,
 		"duration":      0.0,
 		"error":         None,
+		"stdout":        "",
+		"stderr":        "",
+		"startedAt":     None,
+		"endedAt":       None,
 	}
 
 	# Check script exists
@@ -311,17 +338,22 @@ def runScanner(scannerKey, projectId, orgId, outputDir, scriptDir):
 
 	# Execute
 	startTime = time.time()
+	result["startedAt"] = startTime
 	try:
 		proc = subprocess.run(
 			cmd,
+			stdout=subprocess.PIPE,
 			stderr=subprocess.PIPE,
 			text=True,
 			timeout=600,
 		)
 		result["duration"] = time.time() - startTime
+		result["endedAt"] = time.time()
+		result["stdout"] = proc.stdout or ""
+		result["stderr"] = proc.stderr or ""
 
 		if proc.returncode != 0:
-			stderrTail      = (proc.stderr or "").strip().split("\n")[-3:]
+			stderrTail      = (result["stderr"] or "").strip().split("\n")[-3:]
 			result["error"] = " | ".join(stderrTail) if stderrTail else "Non-zero exit code"
 
 		# Count findings from CSV if created
@@ -346,10 +378,12 @@ def runScanner(scannerKey, projectId, orgId, outputDir, scriptDir):
 		result["duration"] = time.time() - startTime
 		result["status"]   = "ERROR"
 		result["error"]    = "Scanner timed out after 600 seconds"
+		result["endedAt"]  = time.time()
 	except Exception as e:
 		result["duration"] = time.time() - startTime
 		result["status"]   = "ERROR"
 		result["error"]    = str(e)
+		result["endedAt"]  = time.time()
 
 	return result
 
@@ -924,6 +958,7 @@ Output:
 	parser.add_argument("--skip-json", dest="skipJson", action="store_true", help="Skip JSON report generation")
 	parser.add_argument("--skip-merge", dest="skipMerge", action="store_true", help="Skip merged CSV generation")
 	parser.add_argument("--skip-summary", dest="skipSummary", action="store_true", help="Skip auto-run of summarize_findings.py")
+	parser.add_argument("--parallel", dest="parallel", action="store_true", help="Run selected scanners concurrently (one worker per runnable scanner)")
 	parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
 	args = parser.parse_args()
 
@@ -973,38 +1008,22 @@ Output:
 		for k in org_scanners:
 			print(f"  {Colors.YELLOW}⊘ Skipping {SCANNERS[k]['name']} (requires --org flag){Colors.RESET}")
 
-	print(f"\n{Colors.BOLD}  Starting security audit ({total_to_run} scanners)...{Colors.RESET}")
+	if args.parallel:
+		print(f"\n{Colors.BOLD}  Starting security audit ({total_to_run} scanners) in parallel...{Colors.RESET}")
+	else:
+		print(f"\n{Colors.BOLD}  Starting security audit ({total_to_run} scanners)...{Colors.RESET}")
 	print(f"  {'═'*65}\n")
 
-	# Run scanners sequentially
+	# Run scanners
 	scannerResults = []
+	skippedResults = []
 	audit_start = time.time()
-	current = 0
-
-	# Project-level scanners
-	for key in project_scanners:
-		current += 1
-		info = SCANNERS[key]
-		print(f"  [{current}/{total_to_run}] {Colors.BOLD}{info['name']}{Colors.RESET} ({info['tests']} tests)")
-
-		result = runScanner(key, args.project, args.org, run_dir, scriptDir)
-		scannerResults.append(result)
-
-		# Print result
-		if result["status"] == "PASS":
-			print(f"         {Colors.GREEN}✓ PASS{Colors.RESET} — 0 findings ({result['duration']:.1f}s)")
-		elif result["status"] == "FINDINGS":
-			print(f"         {Colors.YELLOW}⚠ {result['findingsCount']} finding(s){Colors.RESET} ({result['duration']:.1f}s)")
-		elif result["status"] == "ERROR":
-			print(f"         {Colors.RED}✗ ERROR{Colors.RESET} — {result.get('error', 'Unknown error')}")
-		elif result["status"] == "SKIPPED":
-			print(f"         {Colors.DIM}⊘ SKIPPED{Colors.RESET} — {result.get('error', '')}")
-		print()
-
-	# Org-level scanners
-	for key in org_scanners:
-		if not args.org:
-			scannerResults.append({
+	runnable_scanners = list(project_scanners)
+	if args.org:
+		runnable_scanners.extend(org_scanners)
+	else:
+		for key in org_scanners:
+			skippedResults.append({
 				"key": key,
 				"name": SCANNERS[key]["name"],
 				"status": "SKIPPED",
@@ -1012,23 +1031,55 @@ Output:
 				"csvPath": "",
 				"duration": 0.0,
 				"error": "Organization ID not provided",
+				"stdout": "",
+				"stderr": "",
+				"startedAt": None,
+				"endedAt": None,
 			})
-			continue
 
-		current += 1
-		info = SCANNERS[key]
-		print(f"  [{current}/{total_to_run}] {Colors.BOLD}{info['name']}{Colors.RESET} ({info['tests']} tests)")
+	if args.parallel and runnable_scanners:
+		with ThreadPoolExecutor(max_workers=len(runnable_scanners)) as executor:
+			futureToKey = {
+				executor.submit(runScanner, key, args.project, args.org, run_dir, scriptDir): key
+				for key in runnable_scanners
+			}
+			completed = 0
+			for future in as_completed(futureToKey):
+				key = futureToKey[future]
+				info = SCANNERS[key]
+				completed += 1
+				print(f"  [{completed}/{total_to_run}] {Colors.BOLD}{info['name']}{Colors.RESET} ({info['tests']} tests)")
+				try:
+					result = future.result()
+				except Exception as err:
+					result = {
+						"key": key,
+						"name": info["name"],
+						"status": "ERROR",
+						"findingsCount": 0,
+						"csvPath": os.path.join(run_dir, f"{key}.csv"),
+						"duration": 0.0,
+						"error": str(err),
+						"stdout": "",
+						"stderr": "",
+						"startedAt": None,
+						"endedAt": None,
+					}
+				scannerResults.append(result)
+				printScannerCompletion(result)
+				print()
+	else:
+		current = 0
+		for key in runnable_scanners:
+			current += 1
+			info = SCANNERS[key]
+			print(f"  [{current}/{total_to_run}] {Colors.BOLD}{info['name']}{Colors.RESET} ({info['tests']} tests)")
+			result = runScanner(key, args.project, args.org, run_dir, scriptDir)
+			scannerResults.append(result)
+			printScannerCompletion(result)
+			print()
 
-		result = runScanner(key, args.project, args.org, run_dir, scriptDir)
-		scannerResults.append(result)
-
-		if result["status"] == "PASS":
-			print(f"         {Colors.GREEN}✓ PASS{Colors.RESET} — 0 findings ({result['duration']:.1f}s)")
-		elif result["status"] == "FINDINGS":
-			print(f"         {Colors.YELLOW}⚠ {result['findingsCount']} finding(s){Colors.RESET} ({result['duration']:.1f}s)")
-		elif result["status"] == "ERROR":
-			print(f"         {Colors.RED}✗ ERROR{Colors.RESET} — {result.get('error', 'Unknown error')}")
-		print()
+	scannerResults = orderScannerResults(scannerResults + skippedResults, selected_scanners)
 
 	audit_duration = time.time() - audit_start
 

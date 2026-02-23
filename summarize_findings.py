@@ -8,14 +8,27 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
-# Extract readable category from CSV filename
-def getCategoryFromFilename(csvFile: Path) -> str:
-	parts = csvFile.stem.split("_")
-	if not parts:
+CATEGORY_NORMALIZATION = {
+	"COMPUTE ENGINE":       "COMPUTE",
+	"LOGGING & MONITORING": "LOGGING",
+	"SECRET MANAGER":       "SECRET",
+	"CLOUD RUN":            "RUN",
+	"CLOUD FUNCTIONS":      "FUNCTIONS",
+	"ARTIFACT REGISTRY":    "ARTIFACT",
+	"CLOUD STORAGE":        "STORAGE",
+	"DATAFLOW & DATAPROC":  "DATAFLOW",
+	"CLOUD SQL":            "SQL",
+}
+
+
+# Normalize category from allFindings row
+def getCategoryFromRow(row: Dict[str, str]) -> str:
+	rawCategory = (row.get("category", "") or "").strip().upper()
+	if not rawCategory:
+		rawCategory = (row.get("source_scanner", "") or "").strip().upper()
+	if not rawCategory:
 		return "UNKNOWN"
-	if parts[0].lower() == "cloud" and len(parts) > 1:
-		return f"{parts[0]}_{parts[1]}".upper()
-	return parts[0].upper()
+	return CATEGORY_NORMALIZATION.get(rawCategory, rawCategory)
 
 
 # Load all rows from CSV as dictionaries
@@ -27,11 +40,13 @@ def loadCsvRows(csvFile: Path) -> List[Dict[str, str]]:
 
 # Parse CSV files and aggregate summary
 def buildSummary(findingsDir: str) -> Optional[Dict]:
-	csvFiles = sorted(Path(findingsDir).glob("*.csv"))
-	if not csvFiles:
-		print(f"No CSV files found in {findingsDir}/")
+	findingsPath = Path(findingsDir)
+	allFindingsFile = findingsPath / "allFindings.csv"
+	if not allFindingsFile.exists():
+		print(f"Missing allFindings.csv in {findingsDir}/")
 		return None
 
+	csvFiles = [allFindingsFile]
 	print(f"Processing {len(csvFiles)} CSV files...\n")
 
 	severityCounts: Counter = Counter()
@@ -42,7 +57,6 @@ def buildSummary(findingsDir: str) -> Optional[Dict]:
 	totalFindings = 0
 
 	for csvFile in csvFiles:
-		category = getCategoryFromFilename(csvFile)
 		try:
 			rows = loadCsvRows(csvFile)
 		except Exception as error:
@@ -50,6 +64,7 @@ def buildSummary(findingsDir: str) -> Optional[Dict]:
 			continue
 
 		for row in rows:
+			category = getCategoryFromRow(row)
 			severity = row.get("severity", "UNKNOWN") or "UNKNOWN"
 			testId   = row.get("test_id", "")
 			testName = row.get("test_name", "")

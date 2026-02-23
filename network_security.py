@@ -4,6 +4,8 @@ import argparse
 import csv
 import json
 import subprocess
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -178,6 +180,46 @@ def runCmdJson(cmdArgs, expect="list", timeout=60, errors=None, label=""):
 	return parsed
 
 
+def runCmdJsonWithSpinner(cmdArgs, expect="list", timeout=60, errors=None, label="", showProgress=True):
+	defaultValue = [] if expect == "list" else {}
+	result = {"data": defaultValue}
+	isTty = sys.stdout.isatty()
+	start = time.time()
+
+	def worker():
+		result["data"] = runCmdJson(
+			cmdArgs,
+			expect=expect,
+			timeout=timeout,
+			errors=errors,
+			label=label,
+		)
+
+	thread = threading.Thread(target=worker, daemon=True)
+	thread.start()
+
+	if showProgress and isTty:
+		frames = ["|", "/", "-", "\\"]
+		frameIndex = 0
+		while thread.is_alive():
+			elapsed = time.time() - start
+			print(f"\r      {label} ... {frames[frameIndex % len(frames)]} {elapsed:.1f}s", end="", flush=True)
+			frameIndex += 1
+			thread.join(0.1)
+		thread.join()
+		elapsed = time.time() - start
+		print(f"\r      {label} done in {elapsed:.1f}s{' ' * 24}")
+	else:
+		if showProgress:
+			print(f"      {label} started")
+		thread.join()
+		if showProgress:
+			elapsed = time.time() - start
+			print(f"      {label} done in {elapsed:.1f}s")
+
+	return result["data"]
+
+
 # Print script banner
 
 def printBanner():
@@ -225,24 +267,34 @@ def getTestDependencies(selectedTests):
 def collectCoreNetworkData(ctx, neededDeps, workers):
 	project = ctx["project"]
 	errors = ctx["errors"]
-	collectors = []
+	steps = []
 
 	if "firewalls" in neededDeps:
-		collectors.append(("firewalls", ["gcloud", "compute", "firewall-rules", "list", f"--project={project}", "--format=json"], "compute.firewall-rules.list", "list"))
+		steps.append(("firewalls", ["gcloud", "compute", "firewall-rules", "list", f"--project={project}", "--format=json"], "compute.firewall-rules.list", "list"))
 	if "ssl_policies" in neededDeps:
-		collectors.append(("ssl_policies", ["gcloud", "compute", "ssl-policies", "list", f"--project={project}", "--format=json"], "compute.ssl-policies.list", "list"))
+		steps.append(("ssl_policies", ["gcloud", "compute", "ssl-policies", "list", f"--project={project}", "--format=json"], "compute.ssl-policies.list", "list"))
 	if "https_proxies" in neededDeps:
-		collectors.append(("https_proxies", ["gcloud", "compute", "target-https-proxies", "list", f"--project={project}", "--format=json"], "compute.target-https-proxies.list", "list"))
+		steps.append(("https_proxies", ["gcloud", "compute", "target-https-proxies", "list", f"--project={project}", "--format=json"], "compute.target-https-proxies.list", "list"))
 	if "http_proxies" in neededDeps:
-		collectors.append(("http_proxies", ["gcloud", "compute", "target-http-proxies", "list", f"--project={project}", "--format=json"], "compute.target-http-proxies.list", "list"))
+		steps.append(("http_proxies", ["gcloud", "compute", "target-http-proxies", "list", f"--project={project}", "--format=json"], "compute.target-http-proxies.list", "list"))
 	if "backend_services" in neededDeps:
-		collectors.append(("backend_services", ["gcloud", "compute", "backend-services", "list", f"--project={project}", "--format=json"], "compute.backend-services.list", "list"))
+		steps.append(("backend_services", ["gcloud", "compute", "backend-services", "list", f"--project={project}", "--format=json"], "compute.backend-services.list", "list"))
 	if "networks" in neededDeps:
-		collectors.append(("networks", ["gcloud", "compute", "networks", "list", f"--project={project}", "--format=json"], "compute.networks.list", "list"))
+		steps.append(("networks", ["gcloud", "compute", "networks", "list", f"--project={project}", "--format=json"], "compute.networks.list", "list"))
 	if "ancestors" in neededDeps:
-		collectors.append(("ancestors", ["gcloud", "projects", "get-ancestors", project, "--format=json"], "projects.get-ancestors", "list"))
+		steps.append(("ancestors", ["gcloud", "projects", "get-ancestors", project, "--format=json"], "projects.get-ancestors", "list"))
 
-	if not collectors:
+	if not steps:
+		return
+
+	if workers <= 1:
+		for key, cmdArgs, label, expect in tqdm(steps, desc="    Core collection", unit="step", leave=False):
+			ctx[key] = runCmdJsonWithSpinner(
+				cmdArgs,
+				expect=expect,
+				errors=errors,
+				label=label,
+			)
 		return
 
 	def fetch(key, cmdArgs, label, expect):
@@ -251,9 +303,9 @@ def collectCoreNetworkData(ctx, neededDeps, workers):
 	with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
 		futures = {
 			executor.submit(fetch, key, cmdArgs, label, expect): key
-			for key, cmdArgs, label, expect in collectors
+			for key, cmdArgs, label, expect in steps
 		}
-		for future in tqdm(as_completed(futures), total=len(futures), desc="    Collecting network data", unit="item", leave=False):
+		for future in tqdm(as_completed(futures), total=len(futures), desc="    Core collection", unit="step", leave=False):
 			key, data = future.result()
 			ctx[key] = data
 

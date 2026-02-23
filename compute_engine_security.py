@@ -4,6 +4,8 @@ import argparse
 import csv
 import json
 import subprocess
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -155,6 +157,46 @@ def runCmdJson(cmdArgs, expect="list", timeout=60, errors=None, label=""):
 	return parsed
 
 
+def runCmdJsonWithSpinner(cmdArgs, expect="list", timeout=60, errors=None, label="", showProgress=True):
+	defaultValue = [] if expect == "list" else {}
+	result = {"data": defaultValue}
+	isTty = sys.stdout.isatty()
+	start = time.time()
+
+	def worker():
+		result["data"] = runCmdJson(
+			cmdArgs,
+			expect=expect,
+			timeout=timeout,
+			errors=errors,
+			label=label,
+		)
+
+	thread = threading.Thread(target=worker, daemon=True)
+	thread.start()
+
+	if showProgress and isTty:
+		frames = ["|", "/", "-", "\\"]
+		frameIndex = 0
+		while thread.is_alive():
+			elapsed = time.time() - start
+			print(f"\r      {label} ... {frames[frameIndex % len(frames)]} {elapsed:.1f}s", end="", flush=True)
+			frameIndex += 1
+			thread.join(0.1)
+		thread.join()
+		elapsed = time.time() - start
+		print(f"\r      {label} done in {elapsed:.1f}s{' ' * 24}")
+	else:
+		if showProgress:
+			print(f"      {label} started")
+		thread.join()
+		if showProgress:
+			elapsed = time.time() - start
+			print(f"      {label} done in {elapsed:.1f}s")
+
+	return result["data"]
+
+
 # Print script banner
 def printBanner():
 	print("=" * 70)
@@ -195,21 +237,34 @@ def getTestDependencies(selectedTests):
 def collectComputeAssets(ctx, neededDeps, workers):
 	project = ctx["project"]
 	errors = ctx["errors"]
-	collectors = []
+	steps = []
 
 	if "instances" in neededDeps:
-		collectors.append(("instances", ["gcloud", "compute", "instances", "list", f"--project={project}", "--format=json"], "compute.instances.list"))
+		steps.append(("instances", ["gcloud", "compute", "instances", "list", f"--project={project}", "--format=json"], "compute.instances.list"))
 	if "disks" in neededDeps:
-		collectors.append(("disks", ["gcloud", "compute", "disks", "list", f"--project={project}", "--format=json"], "compute.disks.list"))
+		steps.append(("disks", ["gcloud", "compute", "disks", "list", f"--project={project}", "--format=json"], "compute.disks.list"))
 	if "snapshots" in neededDeps:
-		collectors.append(("snapshots", ["gcloud", "compute", "snapshots", "list", f"--project={project}", "--format=json"], "compute.snapshots.list"))
+		steps.append(("snapshots", ["gcloud", "compute", "snapshots", "list", f"--project={project}", "--format=json"], "compute.snapshots.list"))
+
+	if not steps:
+		return
+
+	if workers <= 1:
+		for key, cmdArgs, label in tqdm(steps, desc="    Core collection", unit="step", leave=False):
+			ctx[key] = runCmdJsonWithSpinner(
+				cmdArgs,
+				expect="list",
+				errors=errors,
+				label=label,
+			)
+		return
 
 	def fetch(key, cmdArgs, label):
 		return key, runCmdJson(cmdArgs, expect="list", errors=errors, label=label)
 
 	with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-		futures = {executor.submit(fetch, key, cmdArgs, label): key for key, cmdArgs, label in collectors}
-		for future in tqdm(as_completed(futures), total=len(futures), desc="    Collecting compute data", unit="item", leave=False):
+		futures = {executor.submit(fetch, key, cmdArgs, label): key for key, cmdArgs, label in steps}
+		for future in tqdm(as_completed(futures), total=len(futures), desc="    Core collection", unit="step", leave=False):
 			key, data = future.result()
 			ctx[key] = data
 

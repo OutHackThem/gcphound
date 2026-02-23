@@ -4,8 +4,17 @@ import argparse
 import json
 import subprocess
 import sys
+import threading
+import time
 from collections import defaultdict
 from datetime import datetime
+
+try:
+	from tqdm import tqdm
+except ImportError:
+	def tqdm(iterable, **kwargs):
+		return iterable
+	tqdm.write = print
 
 
 # ─── Colors ──────────────────────────────────────────────────────────────
@@ -216,28 +225,87 @@ CATEGORIES = [
 ]
 
 
-# ─── Shell helper ────────────────────────────────────────────────────────
+# ─── Command layer ───────────────────────────────────────────────────────
 
-# Run shell command, return stdout
-def runCmd(command):
+# Execute command and return stdout/error
+def runCmdRaw(cmdArgs, timeout=120):
 	try:
-		result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=120)
-		if result.returncode == 0 and result.stdout.strip():
-			return result.stdout.strip()
-	except Exception:
-		pass
-	return None
+		result = subprocess.run(cmdArgs, capture_output=True, text=True, timeout=timeout)
+	except subprocess.TimeoutExpired:
+		return None, f"Timeout after {timeout}s: {' '.join(cmdArgs)}"
+	except Exception as err:
+		return None, f"Command failed: {' '.join(cmdArgs)} | {err}"
+
+	if result.returncode != 0:
+		stderr = (result.stderr or "").strip()
+		return None, f"Exit {result.returncode}: {' '.join(cmdArgs)} | {stderr}"
+	return (result.stdout or "").strip(), None
 
 
-# Parse JSON string, return empty list on failure
-def parseJson(raw):
-	if not raw:
-		return []
+# Execute command and parse JSON response
+def runCmdJson(cmdArgs, expect="list", timeout=120, errors=None, label=""):
+	defaultValue = [] if expect == "list" else {}
+	output, err = runCmdRaw(cmdArgs, timeout=timeout)
+	if err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: {err}")
+		return defaultValue
+	if not output:
+		return defaultValue
 	try:
-		data = json.loads(raw)
-		return data if isinstance(data, list) else [data]
-	except json.JSONDecodeError:
-		return []
+		parsed = json.loads(output)
+	except json.JSONDecodeError as err:
+		if errors is not None:
+			errors.append(f"{label or 'command'}: invalid JSON ({err})")
+		return defaultValue
+	if expect == "list" and not isinstance(parsed, list):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected list JSON")
+		return defaultValue
+	if expect == "dict" and not isinstance(parsed, dict):
+		if errors is not None:
+			errors.append(f"{label or 'command'}: expected dict JSON")
+		return defaultValue
+	return parsed
+
+
+# Execute command and parse JSON with live spinner/elapsed feedback
+def runCmdJsonWithSpinner(cmdArgs, expect="list", timeout=120, errors=None, label="", showProgress=False):
+	defaultValue = [] if expect == "list" else {}
+	result = {"data": defaultValue}
+	isTty = sys.stdout.isatty()
+	start = time.time()
+
+	def worker():
+		result["data"] = runCmdJson(
+			cmdArgs,
+			expect=expect,
+			timeout=timeout,
+			errors=errors,
+			label=label,
+		)
+
+	thread = threading.Thread(target=worker, daemon=True)
+	thread.start()
+
+	if showProgress and isTty:
+		frames = ["|", "/", "-", "\\"]
+		frameIndex = 0
+		while thread.is_alive():
+			elapsed = time.time() - start
+			print(f"\r      {label} ... {frames[frameIndex % len(frames)]} {elapsed:.1f}s", end="", flush=True)
+			frameIndex += 1
+			thread.join(0.1)
+		thread.join()
+		elapsed = time.time() - start
+		print(f"\r      {label} done in {elapsed:.1f}s{' ' * 24}")
+	else:
+		thread.join()
+		if showProgress:
+			elapsed = time.time() - start
+			print(f"      {label} done in {elapsed:.1f}s")
+
+	return result["data"]
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────
@@ -252,396 +320,633 @@ def getResourceName(asset):
 	displayName = asset.get("displayName", "")
 	if displayName:
 		return displayName
-	name  = asset.get("name", "")
+	name = asset.get("name", "")
 	parts = name.split("/")
 	return parts[-1] if parts else "unknown"
+
+
+# Build empty per-project context
+def buildEmptyContext(project, assetsByType):
+	return {
+		"project": project,
+		"assets_by_type": assetsByType,
+		"present_asset_types": set(assetsByType.keys()),
+		"errors": [],
+		"profile": {},
+		"firewalls": [],
+		"instances": [],
+		"sql_instances": [],
+		"clusters": [],
+		"run_services": [],
+		"functions": [],
+		"buckets": [],
+		"bucket_iam": {},
+		"addresses": [],
+		"dns_zones": [],
+		"forwarding_rules": [],
+		"service_accounts": [],
+		"sa_user_keys": {},
+		"project_iam": {},
+		"dataflow_jobs": [],
+		"dataproc_clusters": [],
+	}
 
 
 # ─── Resource discovery via Cloud Asset Inventory ────────────────────────
 
 # Fetch all resources in project via Cloud Asset Inventory
-def discoverAllResources(project):
-	cmd = (
-		f"gcloud asset search-all-resources "
-		f"--scope=projects/{project} "
-		f"--format=json 2>/dev/null"
+def discoverAllResources(project, errors=None, showProgress=False):
+	allAssets = runCmdJsonWithSpinner(
+		["gcloud", "asset", "search-all-resources", f"--scope=projects/{project}", "--format=json"],
+		expect="list",
+		errors=errors,
+		label="asset.search-all-resources",
+		showProgress=showProgress,
 	)
-	raw       = runCmd(cmd)
-	allAssets = parseJson(raw)
-
 	assetsByType = defaultdict(list)
 	for asset in allAssets:
 		assetType = asset.get("assetType", "unknown")
 		assetsByType[assetType].append(asset)
-
 	return assetsByType
 
 
-# ─── Exposure checks ────────────────────────────────────────────────────
+# ─── Collectors ──────────────────────────────────────────────────────────
 
-# Run targeted exposure checks for existing resource types
-def checkExposure(project, assetsByType):
-	exposurePoints = []
-
-	# 1. Firewall rules allowing 0.0.0.0/0
-	if "compute.googleapis.com/Firewall" in assetsByType:
-		raw = runCmd(f"gcloud compute firewall-rules list --project={project} --format=json 2>/dev/null")
-		for rule in parseJson(raw):
-			name      = rule.get("name", "unknown")
-			direction = rule.get("direction", "INGRESS")
-			disabled  = rule.get("disabled", False)
-			if direction == "INGRESS" and not disabled:
-				sourceRanges = rule.get("sourceRanges", [])
-				if "0.0.0.0/0" in sourceRanges:
-					allowed = rule.get("allowed", [])
-					ports   = []
-					for a in allowed:
-						proto    = a.get("IPProtocol", "")
-						portList = a.get("ports", ["all"])
-						ports.append(f"{proto}:{','.join(portList)}")
-					exposurePoints.append({
-						"resource": f"Firewall: {name}",
-						"detail":   f"Allows 0.0.0.0/0 → {', '.join(ports)}",
-						"risk":     "CRITICAL" if "all" in str(ports) else "HIGH",
-					})
-
-	# 2. VMs with external IPs
-	if "compute.googleapis.com/Instance" in assetsByType:
-		raw = runCmd(f"gcloud compute instances list --project={project} --format=json 2>/dev/null")
-		for vm in parseJson(raw):
-			name = vm.get("name", "unknown")
-			zone = vm.get("zone", "").split("/")[-1]
-			for iface in vm.get("networkInterfaces", []):
-				for access in iface.get("accessConfigs", []):
-					extIp = access.get("natIP")
-					if extIp:
-						exposurePoints.append({
-							"resource": f"VM: {name} ({zone})",
-							"detail":   f"External IP {extIp}",
-							"risk":     "HIGH",
-						})
-
-	# 3. Cloud SQL with public IP
-	if "sqladmin.googleapis.com/Instance" in assetsByType:
-		raw = runCmd(f"gcloud sql instances list --project={project} --format=json 2>/dev/null")
-		for db in parseJson(raw):
-			name     = db.get("name", "unknown")
-			settings = db.get("settings", {}).get("ipConfiguration", {})
-			if settings.get("ipv4Enabled", False):
-				for addr in db.get("ipAddresses", []):
-					if addr.get("type") == "PRIMARY":
-						ip        = addr.get("ipAddress", "")
-						networks  = settings.get("authorizedNetworks", [])
-						openToAll = any(n.get("value") == "0.0.0.0/0" for n in networks)
-						exposurePoints.append({
-							"resource": f"Cloud SQL: {name}",
-							"detail":   f"Public IP {ip}" + (" OPEN TO 0.0.0.0/0" if openToAll else ""),
-							"risk":     "CRITICAL" if openToAll else "HIGH",
-						})
-
-	# 4. GKE clusters with public endpoint
-	if "container.googleapis.com/Cluster" in assetsByType:
-		raw = runCmd(f"gcloud container clusters list --project={project} --format=json 2>/dev/null")
-		for cluster in parseJson(raw):
-			name          = cluster.get("name", "unknown")
-			privateConfig = cluster.get("privateClusterConfig", {})
-			if not privateConfig.get("enablePrivateNodes", False):
-				endpoint = cluster.get("endpoint", "")
-				exposurePoints.append({
-					"resource": f"GKE: {name}",
-					"detail":   f"Public endpoint {endpoint}",
-					"risk":     "HIGH",
-				})
-
-	# 5. Cloud Run services with public ingress
-	if "run.googleapis.com/Service" in assetsByType:
-		raw = runCmd(f"gcloud run services list --project={project} --format=json 2>/dev/null")
-		for svc in parseJson(raw):
-			metadata    = svc.get("metadata", {})
-			name        = metadata.get("name", "unknown")
-			annotations = metadata.get("annotations", {})
-			ingress     = annotations.get("run.googleapis.com/ingress", "all")
-			url         = svc.get("status", {}).get("url", "")
-			if ingress == "all" and url:
-				exposurePoints.append({
-					"resource": f"Cloud Run: {name}",
-					"detail":   f"Public ingress → {url}",
-					"risk":     "MEDIUM",
-				})
-
-	# 6. Cloud Functions with ALLOW_ALL ingress
-	if "cloudfunctions.googleapis.com/CloudFunction" in assetsByType:
-		raw = runCmd(f"gcloud functions list --project={project} --format=json 2>/dev/null")
-		for func in parseJson(raw):
-			name    = func.get("name", "").split("/")[-1]
-			ingress = func.get("ingressSettings", "ALLOW_ALL")
-			trigger = func.get("httpsTrigger", {})
-			if ingress == "ALLOW_ALL" and trigger:
-				url = trigger.get("url", "")
-				exposurePoints.append({
-					"resource": f"Cloud Function: {name}",
-					"detail":   f"ALLOW_ALL ingress → {url}",
-					"risk":     "MEDIUM",
-				})
-
-	# 7. Storage buckets with public IAM
-	if "storage.googleapis.com/Bucket" in assetsByType:
-		raw = runCmd(f"gcloud storage buckets list --project={project} --format=json 2>/dev/null")
-		for bucket in parseJson(raw):
-			name   = bucket.get("name", bucket.get("metadata", {}).get("name", "unknown"))
-			iamRaw = runCmd(f"gcloud storage buckets get-iam-policy gs://{name} --format=json 2>/dev/null")
-			if iamRaw:
-				try:
-					iam = json.loads(iamRaw)
-				except json.JSONDecodeError:
-					continue
-				if isinstance(iam, dict):
-					for binding in iam.get("bindings", []):
-						members = binding.get("members", [])
-						if "allUsers" in members or "allAuthenticatedUsers" in members:
-							exposurePoints.append({
-								"resource": f"Bucket: {name}",
-								"detail":   f"Publicly accessible ({binding.get('role', '')})",
-								"risk":     "CRITICAL",
-							})
-							break
-
-	# 8. External/static IP addresses
-	if "compute.googleapis.com/Address" in assetsByType:
-		raw = runCmd(f"gcloud compute addresses list --project={project} --format=json 2>/dev/null")
-		for addr in parseJson(raw):
-			if addr.get("addressType") == "EXTERNAL":
-				name      = addr.get("name", "unknown")
-				ip        = addr.get("address", "")
-				users     = addr.get("users", [])
-				userLabel = users[0].split("/")[-1] if users else "unattached"
-				exposurePoints.append({
-					"resource": f"External IP: {name}",
-					"detail":   f"{ip} → {userLabel}",
-					"risk":     "LOW",
-				})
-
-	# 9. Public DNS zones
-	if "dns.googleapis.com/ManagedZone" in assetsByType:
-		raw = runCmd(f"gcloud dns managed-zones list --project={project} --format=json 2>/dev/null")
-		for zone in parseJson(raw):
-			if zone.get("visibility", "public") == "public":
-				name    = zone.get("name", "unknown")
-				dnsName = zone.get("dnsName", "")
-				exposurePoints.append({
-					"resource": f"DNS Zone: {name}",
-					"detail":   f"Public zone for {dnsName}",
-					"risk":     "LOW",
-				})
-
-	# 10. External load balancers
-	hasFwdRules = (
-		"compute.googleapis.com/ForwardingRule" in assetsByType
-		or "compute.googleapis.com/GlobalForwardingRule" in assetsByType
+def collectFirewalls(ctx, showProgress=False):
+	ctx["firewalls"] = runCmdJsonWithSpinner(
+		["gcloud", "compute", "firewall-rules", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="compute.firewall-rules.list", showProgress=showProgress
 	)
-	if hasFwdRules:
-		raw = runCmd(f"gcloud compute forwarding-rules list --project={project} --format=json 2>/dev/null")
-		for rule in parseJson(raw):
-			scheme = rule.get("loadBalancingScheme", "")
-			if "EXTERNAL" in scheme:
-				name      = rule.get("name", "unknown")
-				ip        = rule.get("IPAddress", "")
-				portRange = rule.get("portRange", "")
-				exposurePoints.append({
-					"resource": f"Load Balancer: {name}",
-					"detail":   f"{ip}:{portRange} (internet-facing)",
-					"risk":     "MEDIUM",
-				})
 
-	# 11. Service accounts with user-managed keys
-	if "iam.googleapis.com/ServiceAccountKey" in assetsByType:
-		raw = runCmd(f"gcloud iam service-accounts list --project={project} --format=json 2>/dev/null")
-		for sa in parseJson(raw):
-			email = sa.get("email", "")
-			if sa.get("disabled", False):
+
+def collectInstances(ctx, showProgress=False):
+	ctx["instances"] = runCmdJsonWithSpinner(
+		["gcloud", "compute", "instances", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="compute.instances.list", showProgress=showProgress
+	)
+
+
+def collectSqlInstances(ctx, showProgress=False):
+	ctx["sql_instances"] = runCmdJsonWithSpinner(
+		["gcloud", "sql", "instances", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="sql.instances.list", showProgress=showProgress
+	)
+
+
+def collectClusters(ctx, showProgress=False):
+	ctx["clusters"] = runCmdJsonWithSpinner(
+		["gcloud", "container", "clusters", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="container.clusters.list", showProgress=showProgress
+	)
+
+
+def collectRunServices(ctx, showProgress=False):
+	ctx["run_services"] = runCmdJsonWithSpinner(
+		["gcloud", "run", "services", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="run.services.list", showProgress=showProgress
+	)
+
+
+def collectFunctions(ctx, showProgress=False):
+	ctx["functions"] = runCmdJsonWithSpinner(
+		["gcloud", "functions", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="functions.list", showProgress=showProgress
+	)
+
+
+def collectBuckets(ctx, showProgress=False):
+	ctx["buckets"] = runCmdJsonWithSpinner(
+		["gcloud", "storage", "buckets", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="storage.buckets.list", showProgress=showProgress
+	)
+
+
+def collectBucketIam(ctx, showProgress=False):
+	bucketIam = {}
+	for bucket in ctx["buckets"]:
+		name = bucket.get("name", bucket.get("metadata", {}).get("name", ""))
+		if not name:
+			continue
+		policy = runCmdJsonWithSpinner(
+			["gcloud", "storage", "buckets", "get-iam-policy", f"gs://{name}", "--format=json"],
+			expect="dict", errors=ctx["errors"], label=f"storage.buckets.get-iam-policy:{name}",
+			showProgress=showProgress
+		)
+		bucketIam[name] = policy
+	ctx["bucket_iam"] = bucketIam
+
+
+def collectAddresses(ctx, showProgress=False):
+	ctx["addresses"] = runCmdJsonWithSpinner(
+		["gcloud", "compute", "addresses", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="compute.addresses.list", showProgress=showProgress
+	)
+
+
+def collectDnsZones(ctx, showProgress=False):
+	ctx["dns_zones"] = runCmdJsonWithSpinner(
+		["gcloud", "dns", "managed-zones", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="dns.managed-zones.list", showProgress=showProgress
+	)
+
+
+def collectForwardingRules(ctx, showProgress=False):
+	ctx["forwarding_rules"] = runCmdJsonWithSpinner(
+		["gcloud", "compute", "forwarding-rules", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="compute.forwarding-rules.list", showProgress=showProgress
+	)
+
+
+def collectServiceAccounts(ctx, showProgress=False):
+	ctx["service_accounts"] = runCmdJsonWithSpinner(
+		["gcloud", "iam", "service-accounts", "list", f"--project={ctx['project']}", "--format=json"],
+		expect="list", errors=ctx["errors"], label="iam.service-accounts.list", showProgress=showProgress
+	)
+
+
+def collectServiceAccountUserKeys(ctx, showProgress=False):
+	saUserKeys = {}
+	for sa in ctx["service_accounts"]:
+		if sa.get("disabled", False):
+			continue
+		email = sa.get("email", "")
+		if not email:
+			continue
+		keys = runCmdJsonWithSpinner(
+			[
+				"gcloud", "iam", "service-accounts", "keys", "list",
+				f"--iam-account={email}", "--managed-by=user", "--format=json"
+			],
+			expect="list", errors=ctx["errors"], label=f"iam.service-accounts.keys.list:{email}",
+			showProgress=showProgress
+		)
+		if keys:
+			saUserKeys[email] = len(keys)
+	ctx["sa_user_keys"] = saUserKeys
+
+
+def collectProjectIam(ctx, showProgress=False):
+	ctx["project_iam"] = runCmdJsonWithSpinner(
+		["gcloud", "projects", "get-iam-policy", ctx["project"], "--format=json"],
+		expect="dict", errors=ctx["errors"], label="projects.get-iam-policy", showProgress=showProgress
+	)
+
+
+def collectDataflowJobs(ctx, showProgress=False):
+	ctx["dataflow_jobs"] = runCmdJsonWithSpinner(
+		["gcloud", "dataflow", "jobs", "list", f"--project={ctx['project']}", "--status=active", "--format=json"],
+		expect="list", errors=ctx["errors"], label="dataflow.jobs.list", showProgress=showProgress
+	)
+
+
+def collectDataprocClusters(ctx, showProgress=False):
+	ctx["dataproc_clusters"] = runCmdJsonWithSpinner(
+		["gcloud", "dataproc", "clusters", "list", f"--project={ctx['project']}", "--region=-", "--format=json"],
+		expect="list", errors=ctx["errors"], label="dataproc.clusters.list", showProgress=showProgress
+	)
+
+
+def buildProjectContext(project, assetsByType, includeAttackPaths=False, showProgress=False):
+	ctx = buildEmptyContext(project, assetsByType)
+	present = ctx["present_asset_types"]
+
+	datasets = set()
+
+	# Exposure dependencies
+	if "compute.googleapis.com/Firewall" in present:
+		datasets.add("firewalls")
+	if "compute.googleapis.com/Instance" in present:
+		datasets.add("instances")
+	if "sqladmin.googleapis.com/Instance" in present:
+		datasets.add("sql_instances")
+	if "container.googleapis.com/Cluster" in present:
+		datasets.add("clusters")
+	if "run.googleapis.com/Service" in present:
+		datasets.add("run_services")
+	if "cloudfunctions.googleapis.com/CloudFunction" in present:
+		datasets.add("functions")
+	if "storage.googleapis.com/Bucket" in present:
+		datasets.update({"buckets", "bucket_iam"})
+	if "compute.googleapis.com/Address" in present or "compute.googleapis.com/GlobalAddress" in present:
+		datasets.add("addresses")
+	if "dns.googleapis.com/ManagedZone" in present:
+		datasets.add("dns_zones")
+	if "compute.googleapis.com/ForwardingRule" in present or "compute.googleapis.com/GlobalForwardingRule" in present:
+		datasets.add("forwarding_rules")
+	if "iam.googleapis.com/ServiceAccountKey" in present:
+		datasets.update({"service_accounts", "sa_user_keys"})
+
+	# Attack-path dependencies
+	if includeAttackPaths:
+		mappingTypes = False
+		if "compute.googleapis.com/Instance" in present:
+			datasets.add("instances")
+			mappingTypes = True
+		if "container.googleapis.com/Cluster" in present:
+			datasets.add("clusters")
+			mappingTypes = True
+		if "cloudfunctions.googleapis.com/CloudFunction" in present:
+			datasets.add("functions")
+			mappingTypes = True
+		if "run.googleapis.com/Service" in present:
+			datasets.add("run_services")
+			mappingTypes = True
+		if "sqladmin.googleapis.com/Instance" in present:
+			datasets.add("sql_instances")
+			mappingTypes = True
+		if "dataflow.googleapis.com/Job" in present:
+			datasets.add("dataflow_jobs")
+			mappingTypes = True
+		if "dataproc.googleapis.com/Cluster" in present:
+			datasets.add("dataproc_clusters")
+			mappingTypes = True
+		if mappingTypes:
+			datasets.add("project_iam")
+
+	collectorOrder = [
+		("firewalls", collectFirewalls),
+		("instances", collectInstances),
+		("sql_instances", collectSqlInstances),
+		("clusters", collectClusters),
+		("run_services", collectRunServices),
+		("functions", collectFunctions),
+		("buckets", collectBuckets),
+		("addresses", collectAddresses),
+		("dns_zones", collectDnsZones),
+		("forwarding_rules", collectForwardingRules),
+		("service_accounts", collectServiceAccounts),
+		("project_iam", collectProjectIam),
+		("dataflow_jobs", collectDataflowJobs),
+		("dataproc_clusters", collectDataprocClusters),
+		("bucket_iam", collectBucketIam),
+		("sa_user_keys", collectServiceAccountUserKeys),
+	]
+
+	activeCollectors = []
+	for dataset, collector in collectorOrder:
+		if dataset not in datasets:
+			continue
+		if dataset == "bucket_iam" and not ctx["buckets"]:
+			continue
+		if dataset == "sa_user_keys" and not ctx["service_accounts"]:
+			continue
+		activeCollectors.append((dataset, collector))
+
+	for dataset, collector in tqdm(activeCollectors, desc="    Core collection", unit="step", leave=False):
+		start = time.time()
+		collector(ctx, showProgress=showProgress)
+		ctx["profile"][f"{dataset}_collection_s"] = time.time() - start
+
+	return ctx
+
+
+# ─── Exposure evaluators (pure) ─────────────────────────────────────────
+
+def evalFirewallExposure(ctx):
+	findings = []
+	for rule in ctx["firewalls"]:
+		name = rule.get("name", "unknown")
+		direction = rule.get("direction", "INGRESS")
+		disabled = rule.get("disabled", False)
+		if direction != "INGRESS" or disabled:
+			continue
+		sourceRanges = rule.get("sourceRanges", [])
+		if "0.0.0.0/0" not in sourceRanges:
+			continue
+		allowed = rule.get("allowed", [])
+		ports = []
+		for entry in allowed:
+			proto = entry.get("IPProtocol", "")
+			portList = entry.get("ports", ["all"])
+			ports.append(f"{proto}:{','.join(portList)}")
+		findings.append({
+			"resource": f"Firewall: {name}",
+			"detail": f"Allows 0.0.0.0/0 → {', '.join(ports)}",
+			"risk": "CRITICAL" if "all" in str(ports) else "HIGH",
+		})
+	return findings
+
+
+def evalVmExternalIps(ctx):
+	findings = []
+	for vm in ctx["instances"]:
+		name = vm.get("name", "unknown")
+		zone = vm.get("zone", "").split("/")[-1]
+		for iface in vm.get("networkInterfaces", []):
+			for access in iface.get("accessConfigs", []):
+				extIp = access.get("natIP")
+				if extIp:
+					findings.append({
+						"resource": f"VM: {name} ({zone})",
+						"detail": f"External IP {extIp}",
+						"risk": "HIGH",
+					})
+	return findings
+
+
+def evalSqlPublicIp(ctx):
+	findings = []
+	for db in ctx["sql_instances"]:
+		name = db.get("name", "unknown")
+		settings = db.get("settings", {}).get("ipConfiguration", {})
+		if not settings.get("ipv4Enabled", False):
+			continue
+		for addr in db.get("ipAddresses", []):
+			if addr.get("type") != "PRIMARY":
 				continue
-			keysRaw = runCmd(
-				f"gcloud iam service-accounts keys list "
-				f"--iam-account={email} --managed-by=user --format=json 2>/dev/null"
-			)
-			keys = parseJson(keysRaw)
-			if keys:
-				exposurePoints.append({
-					"resource": f"SA: {email}",
-					"detail":   f"{len(keys)} user-managed key(s)",
-					"risk":     "MEDIUM",
-				})
+			ip = addr.get("ipAddress", "")
+			networks = settings.get("authorizedNetworks", [])
+			openToAll = any(n.get("value") == "0.0.0.0/0" for n in networks)
+			findings.append({
+				"resource": f"Cloud SQL: {name}",
+				"detail": f"Public IP {ip}" + (" OPEN TO 0.0.0.0/0" if openToAll else ""),
+				"risk": "CRITICAL" if openToAll else "HIGH",
+			})
+	return findings
 
+
+def evalGkePublicEndpoint(ctx):
+	findings = []
+	for cluster in ctx["clusters"]:
+		name = cluster.get("name", "unknown")
+		privateConfig = cluster.get("privateClusterConfig", {})
+		if privateConfig.get("enablePrivateNodes", False):
+			continue
+		endpoint = cluster.get("endpoint", "")
+		findings.append({
+			"resource": f"GKE: {name}",
+			"detail": f"Public endpoint {endpoint}",
+			"risk": "HIGH",
+		})
+	return findings
+
+
+def evalCloudRunPublicIngress(ctx):
+	findings = []
+	for svc in ctx["run_services"]:
+		metadata = svc.get("metadata", {})
+		name = metadata.get("name", "unknown")
+		annotations = metadata.get("annotations", {})
+		ingress = annotations.get("run.googleapis.com/ingress", "all")
+		url = svc.get("status", {}).get("url", "")
+		if ingress == "all" and url:
+			findings.append({
+				"resource": f"Cloud Run: {name}",
+				"detail": f"Public ingress → {url}",
+				"risk": "MEDIUM",
+			})
+	return findings
+
+
+def evalCloudFunctionsAllowAll(ctx):
+	findings = []
+	for func in ctx["functions"]:
+		name = func.get("name", "").split("/")[-1]
+		ingress = func.get("ingressSettings", "ALLOW_ALL")
+		trigger = func.get("httpsTrigger", {})
+		if ingress == "ALLOW_ALL" and trigger:
+			url = trigger.get("url", "")
+			findings.append({
+				"resource": f"Cloud Function: {name}",
+				"detail": f"ALLOW_ALL ingress → {url}",
+				"risk": "MEDIUM",
+			})
+	return findings
+
+
+def evalBucketPublicIam(ctx):
+	findings = []
+	for bucketName, policy in ctx["bucket_iam"].items():
+		for binding in policy.get("bindings", []):
+			members = binding.get("members", [])
+			if "allUsers" in members or "allAuthenticatedUsers" in members:
+				findings.append({
+					"resource": f"Bucket: {bucketName}",
+					"detail": f"Publicly accessible ({binding.get('role', '')})",
+					"risk": "CRITICAL",
+				})
+				break
+	return findings
+
+
+def evalExternalIps(ctx):
+	findings = []
+	for addr in ctx["addresses"]:
+		if addr.get("addressType") != "EXTERNAL":
+			continue
+		name = addr.get("name", "unknown")
+		ip = addr.get("address", "")
+		users = addr.get("users", [])
+		userLabel = users[0].split("/")[-1] if users else "unattached"
+		findings.append({
+			"resource": f"External IP: {name}",
+			"detail": f"{ip} → {userLabel}",
+			"risk": "LOW",
+		})
+	return findings
+
+
+def evalPublicDnsZones(ctx):
+	findings = []
+	for zone in ctx["dns_zones"]:
+		if zone.get("visibility", "public") != "public":
+			continue
+		name = zone.get("name", "unknown")
+		dnsName = zone.get("dnsName", "")
+		findings.append({
+			"resource": f"DNS Zone: {name}",
+			"detail": f"Public zone for {dnsName}",
+			"risk": "LOW",
+		})
+	return findings
+
+
+def evalExternalForwardingRules(ctx):
+	findings = []
+	for rule in ctx["forwarding_rules"]:
+		scheme = rule.get("loadBalancingScheme", "")
+		if "EXTERNAL" not in scheme:
+			continue
+		name = rule.get("name", "unknown")
+		ip = rule.get("IPAddress", "")
+		portRange = rule.get("portRange", "")
+		findings.append({
+			"resource": f"Load Balancer: {name}",
+			"detail": f"{ip}:{portRange} (internet-facing)",
+			"risk": "MEDIUM",
+		})
+	return findings
+
+
+def evalSaUserManagedKeys(ctx):
+	findings = []
+	for email, count in ctx["sa_user_keys"].items():
+		findings.append({
+			"resource": f"SA: {email}",
+			"detail": f"{count} user-managed key(s)",
+			"risk": "MEDIUM",
+		})
+	return findings
+
+
+def checkExposure(ctx):
+	exposurePoints = []
+	evaluators = [
+		("firewalls", evalFirewallExposure),
+		("instances", evalVmExternalIps),
+		("sql_instances", evalSqlPublicIp),
+		("clusters", evalGkePublicEndpoint),
+		("run_services", evalCloudRunPublicIngress),
+		("functions", evalCloudFunctionsAllowAll),
+		("bucket_iam", evalBucketPublicIam),
+		("addresses", evalExternalIps),
+		("dns_zones", evalPublicDnsZones),
+		("forwarding_rules", evalExternalForwardingRules),
+		("sa_user_keys", evalSaUserManagedKeys),
+	]
+	for dataset, evaluator in evaluators:
+		if not ctx.get(dataset):
+			continue
+		exposurePoints.extend(evaluator(ctx))
 	return exposurePoints
 
 
 # ─── Attack path analysis ───────────────────────────────────────────────
 
-# Fetch project IAM policy, return dict of SA email -> roles
-def getProjectIamPolicy(project):
-	raw = runCmd(f"gcloud projects get-iam-policy {project} --format=json 2>/dev/null")
-	if not raw:
-		return {}
-
-	try:
-		policy = json.loads(raw)
-	except json.JSONDecodeError:
-		return {}
-
+# Build SA role map from cached project IAM policy
+def getProjectIamPolicy(ctx):
 	saRoles = defaultdict(list)
-	for binding in policy.get("bindings", []):
+	for binding in ctx.get("project_iam", {}).get("bindings", []):
 		role = binding.get("role", "")
 		for member in binding.get("members", []):
 			if member.startswith("serviceAccount:"):
 				email = member.split(":", 1)[1]
 				saRoles[email].append(role)
-
 	return dict(saRoles)
 
 
-# Map compute/serverless resources to service accounts
-def getResourceSaMapping(project, assetsByType):
+# Map compute/serverless resources to service accounts (from cached datasets)
+def getResourceSaMapping(ctx):
 	mappings = []
+	project = ctx["project"]
 
-	# VMs → service account
-	if "compute.googleapis.com/Instance" in assetsByType:
-		raw = runCmd(f"gcloud compute instances list --project={project} --format=json 2>/dev/null")
-		for vm in parseJson(raw):
-			name     = vm.get("name", "unknown")
-			zone     = vm.get("zone", "").split("/")[-1]
-			saList   = vm.get("serviceAccounts", [])
-			saEmail  = saList[0].get("email", "") if saList else ""
-			exposure = ""
-			for iface in vm.get("networkInterfaces", []):
-				for access in iface.get("accessConfigs", []):
-					extIp = access.get("natIP")
-					if extIp:
-						exposure = f"external IP {extIp}"
-			mappings.append({
-				"resourceType": "VM Instance",
-				"resourceName": f"{name} ({zone})",
-				"saEmail":      saEmail,
-				"exposure":     exposure,
-			})
+	for vm in ctx.get("instances", []):
+		name = vm.get("name", "unknown")
+		zone = vm.get("zone", "").split("/")[-1]
+		saList = vm.get("serviceAccounts", [])
+		saEmail = saList[0].get("email", "") if saList else ""
+		exposure = ""
+		for iface in vm.get("networkInterfaces", []):
+			for access in iface.get("accessConfigs", []):
+				extIp = access.get("natIP")
+				if extIp:
+					exposure = f"external IP {extIp}"
+		mappings.append({
+			"resourceType": "VM Instance",
+			"resourceName": f"{name} ({zone})",
+			"saEmail": saEmail,
+			"exposure": exposure,
+		})
 
-	# GKE clusters → node SA
-	if "container.googleapis.com/Cluster" in assetsByType:
-		raw = runCmd(f"gcloud container clusters list --project={project} --format=json 2>/dev/null")
-		for cluster in parseJson(raw):
-			name       = cluster.get("name", "unknown")
-			location   = cluster.get("location", "")
-			nodeConfig = cluster.get("nodeConfig", {})
-			saEmail    = nodeConfig.get("serviceAccount", "")
-			if saEmail == "default":
-				saEmail = f"{project.replace(':', '-')}@developer.gserviceaccount.com"
-			exposure      = ""
-			privateConfig = cluster.get("privateClusterConfig", {})
-			if not privateConfig.get("enablePrivateNodes", False):
-				endpoint = cluster.get("endpoint", "")
-				exposure = f"public endpoint {endpoint}"
-			mappings.append({
-				"resourceType": "GKE Cluster",
-				"resourceName": f"{name} ({location})",
-				"saEmail":      saEmail,
-				"exposure":     exposure,
-			})
+	for cluster in ctx.get("clusters", []):
+		name = cluster.get("name", "unknown")
+		location = cluster.get("location", "")
+		nodeConfig = cluster.get("nodeConfig", {})
+		saEmail = nodeConfig.get("serviceAccount", "")
+		if saEmail == "default":
+			saEmail = f"{project.replace(':', '-')}@developer.gserviceaccount.com"
+		exposure = ""
+		privateConfig = cluster.get("privateClusterConfig", {})
+		if not privateConfig.get("enablePrivateNodes", False):
+			endpoint = cluster.get("endpoint", "")
+			exposure = f"public endpoint {endpoint}"
+		mappings.append({
+			"resourceType": "GKE Cluster",
+			"resourceName": f"{name} ({location})",
+			"saEmail": saEmail,
+			"exposure": exposure,
+		})
 
-	# Cloud Functions → SA
-	if "cloudfunctions.googleapis.com/CloudFunction" in assetsByType:
-		raw = runCmd(f"gcloud functions list --project={project} --format=json 2>/dev/null")
-		for func in parseJson(raw):
-			name    = func.get("name", "").split("/")[-1]
-			saEmail = func.get("serviceAccountEmail", "")
-			if not saEmail:
-				svcConfig = func.get("serviceConfig", {})
-				saEmail   = svcConfig.get("serviceAccountEmail", "")
-			exposure = ""
-			ingress  = func.get("ingressSettings", "ALLOW_ALL")
-			trigger  = func.get("httpsTrigger", {})
-			if ingress == "ALLOW_ALL" and trigger:
-				url      = trigger.get("url", "")
-				exposure = f"ALLOW_ALL → {url}"
-			mappings.append({
-				"resourceType": "Cloud Function",
-				"resourceName": name,
-				"saEmail":      saEmail,
-				"exposure":     exposure,
-			})
+	for func in ctx.get("functions", []):
+		name = func.get("name", "").split("/")[-1]
+		saEmail = func.get("serviceAccountEmail", "")
+		if not saEmail:
+			saEmail = func.get("serviceConfig", {}).get("serviceAccountEmail", "")
+		exposure = ""
+		ingress = func.get("ingressSettings", "ALLOW_ALL")
+		trigger = func.get("httpsTrigger", {})
+		if ingress == "ALLOW_ALL" and trigger:
+			url = trigger.get("url", "")
+			exposure = f"ALLOW_ALL → {url}"
+		mappings.append({
+			"resourceType": "Cloud Function",
+			"resourceName": name,
+			"saEmail": saEmail,
+			"exposure": exposure,
+		})
 
-	# Cloud Run → SA
-	if "run.googleapis.com/Service" in assetsByType:
-		raw = runCmd(f"gcloud run services list --project={project} --format=json 2>/dev/null")
-		for svc in parseJson(raw):
-			metadata    = svc.get("metadata", {})
-			name        = metadata.get("name", "unknown")
-			spec        = svc.get("spec", {}).get("template", {}).get("spec", {})
-			saEmail     = spec.get("serviceAccountName", "")
-			exposure    = ""
-			annotations = metadata.get("annotations", {})
-			ingress     = annotations.get("run.googleapis.com/ingress", "all")
-			url         = svc.get("status", {}).get("url", "")
-			if ingress == "all" and url:
-				exposure = f"public → {url}"
-			mappings.append({
-				"resourceType": "Cloud Run",
-				"resourceName": name,
-				"saEmail":      saEmail,
-				"exposure":     exposure,
-			})
+	for svc in ctx.get("run_services", []):
+		metadata = svc.get("metadata", {})
+		name = metadata.get("name", "unknown")
+		spec = svc.get("spec", {}).get("template", {}).get("spec", {})
+		saEmail = spec.get("serviceAccountName", "")
+		exposure = ""
+		annotations = metadata.get("annotations", {})
+		ingress = annotations.get("run.googleapis.com/ingress", "all")
+		url = svc.get("status", {}).get("url", "")
+		if ingress == "all" and url:
+			exposure = f"public → {url}"
+		mappings.append({
+			"resourceType": "Cloud Run",
+			"resourceName": name,
+			"saEmail": saEmail,
+			"exposure": exposure,
+		})
 
-	# Cloud SQL → SA
-	if "sqladmin.googleapis.com/Instance" in assetsByType:
-		raw = runCmd(f"gcloud sql instances list --project={project} --format=json 2>/dev/null")
-		for db in parseJson(raw):
-			name     = db.get("name", "unknown")
-			saEmail  = db.get("serviceAccountEmailAddress", "")
-			exposure = ""
-			settings = db.get("settings", {}).get("ipConfiguration", {})
-			if settings.get("ipv4Enabled", False):
-				for addr in db.get("ipAddresses", []):
-					if addr.get("type") == "PRIMARY":
-						exposure = f"public IP {addr.get('ipAddress', '')}"
-			mappings.append({
-				"resourceType": "Cloud SQL",
-				"resourceName": name,
-				"saEmail":      saEmail,
-				"exposure":     exposure,
-			})
+	for db in ctx.get("sql_instances", []):
+		name = db.get("name", "unknown")
+		saEmail = db.get("serviceAccountEmailAddress", "")
+		exposure = ""
+		settings = db.get("settings", {}).get("ipConfiguration", {})
+		if settings.get("ipv4Enabled", False):
+			for addr in db.get("ipAddresses", []):
+				if addr.get("type") == "PRIMARY":
+					exposure = f"public IP {addr.get('ipAddress', '')}"
+		mappings.append({
+			"resourceType": "Cloud SQL",
+			"resourceName": name,
+			"saEmail": saEmail,
+			"exposure": exposure,
+		})
 
-	# Dataflow jobs → SA
-	if "dataflow.googleapis.com/Job" in assetsByType:
-		raw = runCmd(f"gcloud dataflow jobs list --project={project} --status=active --format=json 2>/dev/null")
-		for job in parseJson(raw):
-			name    = job.get("name", "unknown")
-			saEmail = job.get("serviceAccountEmail", "")
-			mappings.append({
-				"resourceType": "Dataflow Job",
-				"resourceName": name,
-				"saEmail":      saEmail,
-				"exposure":     "",
-			})
+	for job in ctx.get("dataflow_jobs", []):
+		name = job.get("name", "unknown")
+		saEmail = job.get("serviceAccountEmail", "") or job.get("environment", {}).get("serviceAccountEmail", "")
+		mappings.append({
+			"resourceType": "Dataflow Job",
+			"resourceName": name,
+			"saEmail": saEmail,
+			"exposure": "",
+		})
 
-	# Dataproc clusters → SA
-	if "dataproc.googleapis.com/Cluster" in assetsByType:
-		raw = runCmd(f"gcloud dataproc clusters list --project={project} --region=- --format=json 2>/dev/null")
-		for cluster in parseJson(raw):
-			name      = cluster.get("clusterName", "unknown")
-			gceConfig = cluster.get("config", {}).get("gceClusterConfig", {})
-			saEmail   = gceConfig.get("serviceAccountEmail", "")
-			mappings.append({
-				"resourceType": "Dataproc Cluster",
-				"resourceName": name,
-				"saEmail":      saEmail,
-				"exposure":     "",
-			})
+	for cluster in ctx.get("dataproc_clusters", []):
+		name = cluster.get("clusterName", "unknown")
+		gceConfig = cluster.get("config", {}).get("gceClusterConfig", {})
+		saEmail = gceConfig.get("serviceAccountEmail", "") or gceConfig.get("serviceAccount", "")
+		mappings.append({
+			"resourceType": "Dataproc Cluster",
+			"resourceName": name,
+			"saEmail": saEmail,
+			"exposure": "",
+		})
 
 	return mappings
 
 
 # Build attack path analysis: resource → SA → IAM roles → blast radius
-def analyzeAttackPaths(project, assetsByType, exposurePoints):
-	saRoles       = getProjectIamPolicy(project)
-	resourceSaMap = getResourceSaMapping(project, assetsByType)
+def analyzeAttackPaths(ctx, exposurePoints):
+	saRoles = getProjectIamPolicy(ctx)
+	resourceSaMap = getResourceSaMapping(ctx)
 
 	attackPaths = []
 	for mapping in resourceSaMap:
@@ -1260,7 +1565,12 @@ Examples:
 	if args.output == "text":
 		print(f"\t{BLUE}[1/{steps}]{RESET} Fetching resource inventory via Cloud Asset API...", flush=True)
 
-	assetsByType = discoverAllResources(project)
+	bootstrapErrors = []
+	assetsByType = discoverAllResources(
+		project,
+		errors=bootstrapErrors,
+		showProgress=(args.output == "text"),
+	)
 
 	if not assetsByType:
 		if args.output == "text":
@@ -1272,6 +1582,13 @@ Examples:
 		sys.exit(1)
 
 	totalResources = sum(len(v) for v in assetsByType.values())
+	ctx = buildProjectContext(
+		project,
+		assetsByType,
+		includeAttackPaths=args.attack_paths,
+		showProgress=(args.output == "text"),
+	)
+	ctx["errors"] = bootstrapErrors + ctx["errors"]
 
 	if args.output == "text":
 		print(f"\t{GREEN}[+]{RESET} Found {BOLD}{totalResources}{RESET} resources across {BOLD}{len(assetsByType)}{RESET} types\n")
@@ -1281,7 +1598,7 @@ Examples:
 	if args.output == "text":
 		print(f"\t{BLUE}[2/{steps}]{RESET} Checking external exposure for active resource types...", flush=True)
 
-	exposurePoints = checkExposure(project, assetsByType)
+	exposurePoints = checkExposure(ctx)
 
 	if args.output == "text":
 		exposureCount = len(exposurePoints)
@@ -1300,7 +1617,7 @@ Examples:
 		if args.output == "text":
 			print(f"\t{BLUE}[3/{steps}]{RESET} Mapping resources → service accounts → IAM permissions...", flush=True)
 
-		apResults, sharedSa, saRoles = analyzeAttackPaths(project, assetsByType, exposurePoints)
+		apResults, sharedSa, saRoles = analyzeAttackPaths(ctx, exposurePoints)
 
 		if args.output == "text":
 			mapped = sum(1 for p in apResults if p["saEmail"])
@@ -1315,6 +1632,9 @@ Examples:
 		printResults(assetsByType, exposurePoints, project, apResults)
 		if args.attack_paths and apResults is not None:
 			printAttackPaths(apResults, sharedSa, saRoles, project, assetsByType)
+
+	if args.output == "text" and ctx["errors"]:
+		print(f"\n\t{YELLOW}Warning:{RESET} {len(ctx['errors'])} collector command error(s) encountered.")
 
 
 if __name__ == "__main__":
